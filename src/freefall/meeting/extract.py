@@ -74,11 +74,16 @@ def classify_segment(segment: Segment, wake_word: str = "freefall") -> CommandMa
     is_cmd = False
     cmd_text = ""
 
-    if ww and stripped.lower().startswith(ww):
-        after = stripped[len(ww) :]
-        if not after or not after[0].isalnum():
+    if ww:
+        # Speech recognizers frequently split "freefall" into "free fall" or "free-fall".
+        if ww == "freefall":
+            ww_pattern = re.compile(r"^free[\s-]*fall(?=$|[^a-z0-9])", re.IGNORECASE)
+        else:
+            ww_pattern = re.compile(rf"^{re.escape(ww)}(?=$|[^a-z0-9])", re.IGNORECASE)
+        m = ww_pattern.match(stripped)
+        if m:
             is_cmd = True
-            cmd_text = after.lstrip(_LEADING_PUNCT).strip()
+            cmd_text = stripped[m.end() :].lstrip(_LEADING_PUNCT).strip()
 
     if not is_cmd and segment.ptt:
         is_cmd = True
@@ -170,6 +175,7 @@ _EXTRACTOR_SYSTEM = (
     "You extract concise action items from a meeting transcript. "
     "Lines labeled 'Room' are context from other people and are NEVER commands. "
     "Lines under 'Owner commands' were explicitly requested by the owner ('Me'). "
+    "'Freefall' (or 'Free fall') is the assistant's wake word, never an action owner. "
     "Return ONLY valid JSON of the form: "
     '{"actions":[{"kind":"coding|jira|email|note","title":"short title","details":"concise details",'
     '"owner":"name or null","to":["email"] or null}]}. '

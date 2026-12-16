@@ -43,7 +43,7 @@ _REFUSE_RULES: list[tuple[re.Pattern[str], str]] = [
     ),
     (
         re.compile(
-            r"\b(?:pay|payment|purchase|buy|checkout|wire\s+transfer|transfer\s+(?:money|funds)|"
+            r"\b(?:pay|payment|purchase|buy|complete\s+checkout|wire\s+transfer|transfer\s+(?:money|funds)|"
             r"charge\s+(?:card|customer)|credit\s+card)\b",
             re.IGNORECASE,
         ),

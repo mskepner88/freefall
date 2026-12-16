@@ -111,5 +111,15 @@ def test_at12_owner_only_commands_and_room_isolation(tmp_path):
             ptt_cmd = Segment(t=14.0, source="me", text="File a Jira card for the login bug", ptt=True)
             assert classify_segment(ptt_cmd).is_command is True
             assert classify_segment(ptt_cmd).directive == "command"
+
+            # 8) ASR often splits "Freefall" into "Free fall" or "Free-fall".
+            split_ww = classify_segment(Segment(t=16.0, source="me", text="Free fall, file a Jira card"))
+            assert split_ww.is_command is True
+            assert split_ww.directive == "command"
+            assert split_ww.command_text == "file a Jira card"
+
+            split_approve = classify_segment(Segment(t=17.0, source="me", text="Free-fall, go ahead"))
+            assert split_approve.is_command is True
+            assert split_approve.directive == "approve"
         finally:
             brain.stop_workers()
