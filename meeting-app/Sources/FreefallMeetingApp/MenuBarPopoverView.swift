@@ -78,15 +78,31 @@ struct MenuBarPopoverView: View {
                 Text(err)
                     .font(.system(size: 11))
                     .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
                     .padding(8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(Color.red.opacity(0.08))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.red.opacity(0.25), lineWidth: 1))
             } else if let msg = controller.statusMessage {
-                Text(msg)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(msg)
+                        .font(.system(size: 11))
+                        .foregroundStyle(controller.needsScreenRecordingPermission ? .orange : .secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    if controller.needsScreenRecordingPermission {
+                        Button("Open Screen Recording Settings") {
+                            controller.openScreenRecordingSettings()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.primary.opacity(0.05))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.primary.opacity(0.12), lineWidth: 1))
             }
 
             // Waiting approvals inline

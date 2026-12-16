@@ -16,6 +16,7 @@ final class MeetingController: ObservableObject {
     @Published var actions: [MeetingAction] = []
     @Published var lastError: String?
     @Published var statusMessage: String?
+    @Published var needsScreenRecordingPermission = false
 
     private var tunnel: SSHTunnelManager?
     private var brainClient: BrainClient?
@@ -144,8 +145,14 @@ final class MeetingController: ObservableObject {
                     Task { @MainActor in self?.micLevel = lvl }
                 }
             )
-            try await engine.start()
+            let warning = try await engine.start()
             self.audioEngine = engine
+            if let warning {
+                self.statusMessage = warning
+                self.needsScreenRecordingPermission = warning.contains("Screen Recording")
+            } else {
+                self.needsScreenRecordingPermission = false
+            }
 
             self.sessionStart = Date()
             self.elapsedSeconds = 0
@@ -277,6 +284,12 @@ final class MeetingController: ObservableObject {
             return
         }
         onOpenPanelRequested?(client.panelBootstrapURL())
+    }
+
+    func openScreenRecordingSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
     }
 
     func copyRecapToClipboard() {

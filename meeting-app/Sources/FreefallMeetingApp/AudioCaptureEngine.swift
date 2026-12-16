@@ -77,18 +77,28 @@ final class AudioCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         super.init()
     }
 
-    func start() async throws {
+    func start() async throws -> String? {
         let granted = await requestMicPermission()
         guard granted else { throw AudioCaptureError.micPermissionDenied }
 
         try startMicEngine()
         switch mode {
         case .systemAndMic:
-            try await startScreenCaptureKitAudio()
+            do {
+                try await startScreenCaptureKitAudio()
+                return nil
+            } catch {
+                // Screen Recording TCC declined or revoked after rebuild: keep mic recording alive!
+                if (try? startBlackHoleEngine()) != nil {
+                    return "Screen Recording permission needed for native system audio; using BlackHole + Mic instead."
+                }
+                return "Screen Recording permission needed for Room audio — recording Microphone only. Grant access in System Settings > Screen & System Audio Recording."
+            }
         case .blackHoleAndMic:
             try startBlackHoleEngine()
+            return nil
         case .micOnly:
-            break
+            return nil
         }
     }
 
