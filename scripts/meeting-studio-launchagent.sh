@@ -31,23 +31,24 @@ case "${1:-status}" in
     chmod 600 "$TOKEN_FILE"
     mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs" "$(dirname "$WRAPPER")"
 
-    JIRA_FLAGS=""
+    JIRA_EXPORTS=""
     if [ -f "$JIRA_ENV_FILE" ]; then
       chmod 600 "$JIRA_ENV_FILE"
-      JIRA_FLAGS="--jira-project \"$JIRA_PROJECT\" --jira-command \"$REPO_DIR/.venv/bin/python\" \"$REPO_DIR/scripts/meeting-jira-create.py\" --project \"{project}\" --title \"{title}\" --details \"{details}\""
+      JIRA_EXPORTS="export FREEFALL_MEETING_JIRA_PROJECT=\"$JIRA_PROJECT\"
+export FREEFALL_MEETING_JIRA_COMMAND='[\"$REPO_DIR/.venv/bin/python\",\"$REPO_DIR/scripts/meeting-jira-create.py\",\"--project\",\"{project}\",\"--title\",\"{title}\",\"--details\",\"{details}\"]'"
     fi
 
     cat > "$WRAPPER" <<EOF
 #!/bin/sh
 set -eu
 export FREEFALL_MEETING_TOKEN="\$(tr -d '\r\n' < "$TOKEN_FILE")"
+$JIRA_EXPORTS
 exec "$REPO_DIR/.venv/bin/freefall" meeting serve \\
   --host 127.0.0.1 \\
   --port "$PORT" \\
   --stt "$STT" \\
   --llm-url http://127.0.0.1:11434/v1 \\
-  --llm-model "$MODEL" \\
-  $JIRA_FLAGS
+  --llm-model "$MODEL"
 EOF
     chmod 700 "$WRAPPER"
 
