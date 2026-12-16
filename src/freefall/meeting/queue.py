@@ -39,6 +39,7 @@ class ActionItem:
     log_path: str | None = None
     worktree_path: str | None = None
     branch: str | None = None
+    output: str | None = None
     error: str | None = None
     safety_verdict: str | None = None
     safety_reason: str | None = None
@@ -336,6 +337,7 @@ class ActionQueue:
                         item,
                         state="done" if res.get("status") == "done" else "draft_ready",
                         log_path=res.get("log"),
+                        output=res.get("output") or None,
                     )
             else:
                 with self._lock:

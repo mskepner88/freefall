@@ -89,13 +89,22 @@ public struct AudioChunk: Sendable {
     public let tStart: Double
     public let pcm16: Data
     public let ptt: Bool
+    public let isPartial: Bool
     public let capturedAt: Date
 
-    public init(source: String, tStart: Double, pcm16: Data, ptt: Bool, capturedAt: Date = Date()) {
+    public init(
+        source: String,
+        tStart: Double,
+        pcm16: Data,
+        ptt: Bool,
+        isPartial: Bool = false,
+        capturedAt: Date = Date()
+    ) {
         self.source = source
         self.tStart = tStart
         self.pcm16 = pcm16
         self.ptt = ptt
+        self.isPartial = isPartial
         self.capturedAt = capturedAt
     }
 }
@@ -156,10 +165,155 @@ public final class ChunkAccumulator: @unchecked Sendable {
             tStart: chunkStartOffset,
             pcm16: buffer,
             ptt: source == "me" ? pttActiveInChunk : false,
+            isPartial: false,
             capturedAt: now
         )
         buffer = Data()
         pttActiveInChunk = false
         return out
+    }
+}
+
+/// Real-time energy-based VAD endpointing buffer for near-real-time transcription.
+///
+/// - Keeps a short pre-roll (~250ms) so the start of each sentence is never clipped.
+/// - While speech is active, emits throttled `isPartial = true` previews every `partialIntervalSeconds`.
+/// - Flushes a finalized (`isPartial = false`) utterance as soon as silence lasts `pauseSeconds` (~0.5s),
+///   or when the utterance reaches `maxUtteranceSeconds` (~5.0s).
+public final class SpeechEndpointBuffer: @unchecked Sendable {
+    private let lock = NSLock()
+    private let source: String
+    private let speechThreshold: Double
+    private let pauseBytes: Int
+    private let maxBytes: Int
+    private let preRollBytes: Int
+    private let partialStepBytes: Int
+    private let minSpeechBytes: Int
+    private let sessionStart: Date
+
+    private var preRoll = Data()
+    private var utterance = Data()
+    private var speaking = false
+    private var trailingSilentBytes = 0
+    private var bytesSinceLastPartial = 0
+    private var utteranceStartOffset: Double = 0
+    private var pttInUtterance = false
+
+    public init(
+        source: String,
+        speechThreshold: Double = 65.0,
+        pauseSeconds: Double = 0.50,
+        maxUtteranceSeconds: Double = 5.0,
+        partialIntervalSeconds: Double = 1.0,
+        preRollSeconds: Double = 0.25,
+        sessionStart: Date = Date()
+    ) {
+        let bytesPerSec = Double(PCMResampler.targetRate * 2)
+        self.source = source
+        self.speechThreshold = max(15.0, speechThreshold)
+        self.pauseBytes = max(3200, Int(pauseSeconds * bytesPerSec))
+        self.maxBytes = max(32_000, Int(maxUtteranceSeconds * bytesPerSec))
+        self.preRollBytes = max(0, Int(preRollSeconds * bytesPerSec))
+        self.partialStepBytes = max(6400, Int(partialIntervalSeconds * bytesPerSec))
+        self.minSpeechBytes = Int(0.20 * bytesPerSec)
+        self.sessionStart = sessionStart
+    }
+
+    public func append(pcm16: Data, ptt: Bool, now: Date = Date()) -> [AudioChunk] {
+        guard !pcm16.isEmpty else { return [] }
+        lock.lock()
+        defer { lock.unlock() }
+
+        let rms = PCMResampler.rms(pcm16: pcm16)
+        let isSpeech = rms >= speechThreshold || (source == "me" && ptt)
+        var emitted: [AudioChunk] = []
+
+        if !speaking {
+            if isSpeech {
+                speaking = true
+                trailingSilentBytes = 0
+                bytesSinceLastPartial = 0
+                pttInUtterance = (source == "me" && ptt)
+                let preDuration = Double(preRoll.count) / Double(PCMResampler.targetRate * 2)
+                utteranceStartOffset = max(0, now.timeIntervalSince(sessionStart) - preDuration)
+                utterance = preRoll
+                utterance.append(pcm16)
+                preRoll.removeAll(keepingCapacity: true)
+            } else {
+                preRoll.append(pcm16)
+                if preRoll.count > preRollBytes {
+                    preRoll.removeFirst(preRoll.count - preRollBytes)
+                }
+                return []
+            }
+        } else {
+            if source == "me" && ptt {
+                pttInUtterance = true
+            }
+            utterance.append(pcm16)
+            bytesSinceLastPartial += pcm16.count
+            if isSpeech {
+                trailingSilentBytes = 0
+            } else {
+                trailingSilentBytes += pcm16.count
+            }
+        }
+
+        // Finalize on pause or max utterance cap.
+        if trailingSilentBytes >= pauseBytes || utterance.count >= maxBytes {
+            if utterance.count >= minSpeechBytes {
+                emitted.append(AudioChunk(
+                    source: source,
+                    tStart: utteranceStartOffset,
+                    pcm16: utterance,
+                    ptt: source == "me" ? pttInUtterance : false,
+                    isPartial: false,
+                    capturedAt: now
+                ))
+            }
+            resetLocked()
+            return emitted
+        }
+
+        // Emit live mid-sentence partial preview while speaker is still talking.
+        if bytesSinceLastPartial >= partialStepBytes && utterance.count >= minSpeechBytes {
+            bytesSinceLastPartial = 0
+            emitted.append(AudioChunk(
+                source: source,
+                tStart: utteranceStartOffset,
+                pcm16: utterance,
+                ptt: false,
+                isPartial: true,
+                capturedAt: now
+            ))
+        }
+        return emitted
+    }
+
+    public func flush(now: Date = Date()) -> AudioChunk? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard speaking, utterance.count >= minSpeechBytes else {
+            resetLocked()
+            return nil
+        }
+        let out = AudioChunk(
+            source: source,
+            tStart: utteranceStartOffset,
+            pcm16: utterance,
+            ptt: source == "me" ? pttInUtterance : false,
+            isPartial: false,
+            capturedAt: now
+        )
+        resetLocked()
+        return out
+    }
+
+    private func resetLocked() {
+        speaking = false
+        trailingSilentBytes = 0
+        bytesSinceLastPartial = 0
+        pttInUtterance = false
+        utterance.removeAll(keepingCapacity: true)
     }
 }

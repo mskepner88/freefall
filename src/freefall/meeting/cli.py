@@ -37,6 +37,12 @@ def add_meeting_parser(subparsers) -> None:
     sv.add_argument("--coding-cli", choices=["claude", "codex", "cursor-agent"], help="coding CLI for coding actions")
     sv.add_argument("--coding-repo", help="local git repo clone for coding worktrees")
     sv.add_argument("--auto-start-coding", action="store_true", default=None, help="auto-start non-escalated coding")
+    sv.add_argument("--jira-project", help="default Jira project key, e.g. H5")
+    sv.add_argument(
+        "--jira-command",
+        nargs="+",
+        help="argv template executed on Jira approval (placeholders: {project}, {title}, {details})",
+    )
     sv.add_argument("--extract-every", dest="extract_every_seconds", type=int, help="extraction cadence in seconds")
     sv.set_defaults(func=cmd_meeting_serve)
 
@@ -118,6 +124,8 @@ def cmd_meeting_serve(args) -> int:
             "coding_cli",
             "coding_repo",
             "auto_start_coding",
+            "jira_project",
+            "jira_command",
             "extract_every_seconds",
         ),
     )

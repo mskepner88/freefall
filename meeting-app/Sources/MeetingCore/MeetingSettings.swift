@@ -44,7 +44,7 @@ public struct MeetingSettings: Equatable, Sendable {
         remotePort: Int = 8790,
         directServerURL: String = "http://100.91.1.5:8790",
         audioMode: AudioCaptureMode = .systemAndMic,
-        chunkSeconds: Double = 8.0,
+        chunkSeconds: Double = 5.0,
         silenceRMS: Double = 50.0,
         showFloatingPill: Bool = true,
         detectMeetingApps: Bool = true

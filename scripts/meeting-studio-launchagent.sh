@@ -17,6 +17,8 @@ LOG_OUT="$HOME/Library/Logs/freefall-meeting-brain.log"
 MODEL="${FREEFALL_MEETING_LLM_MODEL:-gemma4:26b-mlx}"
 STT="${FREEFALL_MEETING_STT:-parakeet:v3}"
 PORT="${FREEFALL_MEETING_PORT:-8790}"
+JIRA_PROJECT="${FREEFALL_MEETING_JIRA_PROJECT:-H5}"
+JIRA_ENV_FILE="$HOME/.config/freefall/jira.env"
 
 case "${1:-status}" in
   install)
@@ -29,6 +31,12 @@ case "${1:-status}" in
     chmod 600 "$TOKEN_FILE"
     mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs" "$(dirname "$WRAPPER")"
 
+    JIRA_FLAGS=""
+    if [ -f "$JIRA_ENV_FILE" ]; then
+      chmod 600 "$JIRA_ENV_FILE"
+      JIRA_FLAGS="--jira-project \"$JIRA_PROJECT\" --jira-command \"$REPO_DIR/.venv/bin/python\" \"$REPO_DIR/scripts/meeting-jira-create.py\" --project \"{project}\" --title \"{title}\" --details \"{details}\""
+    fi
+
     cat > "$WRAPPER" <<EOF
 #!/bin/sh
 set -eu
@@ -38,7 +46,8 @@ exec "$REPO_DIR/.venv/bin/freefall" meeting serve \\
   --port "$PORT" \\
   --stt "$STT" \\
   --llm-url http://127.0.0.1:11434/v1 \\
-  --llm-model "$MODEL"
+  --llm-model "$MODEL" \\
+  $JIRA_FLAGS
 EOF
     chmod 700 "$WRAPPER"
 

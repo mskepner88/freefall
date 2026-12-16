@@ -163,13 +163,30 @@ def test_tier2_panel_edit_rechecks_safety_and_serves_logs(tmp_path):
             assert r_bad.json()["action"]["state"] == "rejected"
             assert r_bad.json()["action"]["safety_verdict"] == "refuse"
 
-            # Approve Jira -> wait idle -> GET /actions/<id>/log serves output
+            # Approve Jira -> wait idle -> GET /actions/<id>/log serves output and action.output captures first line
             r_app = http.post(f"{srv.base_url}/actions/{jira.id}/approve", headers={"X-Freefall-Panel": "1"})
             assert r_app.status_code == 200
             assert srv.brain.queue.wait_idle(timeout=5.0)
+            assert srv.brain.queue.get(jira.id).output == "jira-cli-output-ok"
             r_log = http.get(f"{srv.base_url}/actions/{jira.id}/log")
             assert r_log.status_code == 200
             assert "jira-cli-output-ok" in r_log.text
+
+
+def test_realtime_partial_audio_emits_sse_without_polluting_notes(tmp_path):
+    cfg = MeetingConfig(host="127.0.0.1", port=0, stt="fake:live partial words", notes_dir=str(tmp_path / "m"))
+    with MeetingServer(cfg, token=VALID_TOKEN) as srv:
+        h = {"Authorization": f"Bearer {VALID_TOKEN}"}
+        pcm = b"\xe8\x03\x18\xfc" * 8000  # 1.0 s of 16 kHz mono PCM16
+        with httpx.Client(trust_env=False) as http:
+            r = http.post(f"{srv.base_url}/audio?source=me&t=1.0&partial=1", headers=h, content=pcm)
+            assert r.status_code == 202
+            srv.brain.flush(timeout=5.0)
+            # Partial appeared as a `partial` SSE event, NOT in notes.md!
+            partial_evs = [ev for ev in srv.brain.event_bus.history() if ev.type == "partial"]
+            assert len(partial_evs) == 1
+            assert "live partial" in partial_evs[0].data["text"]
+            assert srv.brain.notes.segment_count() == 0
 
 
 def test_tier2_ptt_state_and_echo_guard(tmp_path):

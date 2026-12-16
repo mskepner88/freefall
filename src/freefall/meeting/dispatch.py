@@ -269,7 +269,8 @@ def dispatch_jira(
     if proc.returncode != 0:
         raise DispatchError(f"jira command exited with status {proc.returncode} (see {log_path.name})")
 
-    return {"status": "done", "log": str(log_path)}
+    first_line = next((ln.strip() for ln in proc.stdout.splitlines() if ln.strip()), "")
+    return {"status": "done", "log": str(log_path), "output": first_line}
 
 
 def write_email_draft(

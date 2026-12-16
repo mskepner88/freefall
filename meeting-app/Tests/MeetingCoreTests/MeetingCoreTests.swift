@@ -181,4 +181,38 @@ final class MeetingCoreTests: XCTestCase {
         let notes = try await client.fetchNotes()
         XCTAssertTrue(notes.contains { $0.contains("Me: hello from swift") }, "notes: \(notes)")
     }
+
+    func testSpeechEndpointBufferEmitsPartialsAndFinalizesOnPause() {
+        let vad = SpeechEndpointBuffer(
+            source: "me",
+            speechThreshold: 100.0,
+            pauseSeconds: 0.4,
+            maxUtteranceSeconds: 5.0,
+            partialIntervalSeconds: 0.6,
+            preRollSeconds: 0.2
+        )
+        let silentFrame = Data(repeating: 0, count: 6400)  // 0.2s silence
+        var loudSamples = [Int16](repeating: 0, count: 3200)  // 0.2s speech
+        for i in 0..<loudSamples.count { loudSamples[i] = (i % 2 == 0) ? 1500 : -1500 }
+        let loudFrame = loudSamples.withUnsafeBufferPointer { Data(bytes: $0.baseAddress!, count: $0.count * 2) }
+
+        // Pure silence emits nothing (only fills pre-roll)
+        XCTAssertTrue(vad.append(pcm16: silentFrame, ptt: false).isEmpty)
+        XCTAssertTrue(vad.append(pcm16: silentFrame, ptt: false).isEmpty)
+
+        // 0.8s of speech -> should emit at least one partial preview
+        var partials: [AudioChunk] = []
+        for _ in 0..<4 {
+            partials.append(contentsOf: vad.append(pcm16: loudFrame, ptt: false))
+        }
+        XCTAssertTrue(partials.contains { $0.isPartial }, "expected mid-sentence partial")
+
+        // 0.4s of trailing silence -> finalizes immediately with isPartial=false and includes pre-roll
+        var finals: [AudioChunk] = []
+        finals.append(contentsOf: vad.append(pcm16: silentFrame, ptt: false))
+        finals.append(contentsOf: vad.append(pcm16: silentFrame, ptt: false))
+        XCTAssertEqual(finals.count, 1)
+        XCTAssertFalse(finals[0].isPartial)
+        XCTAssertGreaterThan(finals[0].pcm16.count, loudFrame.count * 4)  // includes pre-roll
+    }
 }

@@ -35,8 +35,8 @@ final class AudioCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     private let onMicLevel: (Double) -> Void
 
     private let sessionStart = Date()
-    private let meAcc: ChunkAccumulator
-    private let roomAcc: ChunkAccumulator
+    private let meAcc: SpeechEndpointBuffer
+    private let roomAcc: SpeechEndpointBuffer
 
     private var micEngine: AVAudioEngine?
     private var blackHoleEngine: AVAudioEngine?
@@ -46,6 +46,7 @@ final class AudioCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
     init(
         mode: AudioCaptureMode,
         chunkSeconds: Double,
+        silenceRMS: Double = 50.0,
         isPTTActive: @escaping () -> Bool,
         onChunk: @escaping (AudioChunk) -> Void,
         onMicLevel: @escaping (Double) -> Void
@@ -55,8 +56,24 @@ final class AudioCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.isPTTActive = isPTTActive
         self.onChunk = onChunk
         self.onMicLevel = onMicLevel
-        self.meAcc = ChunkAccumulator(source: "me", chunkSeconds: chunkSeconds, sessionStart: sessionStart)
-        self.roomAcc = ChunkAccumulator(source: "room", chunkSeconds: chunkSeconds, sessionStart: sessionStart)
+        let threshold = max(silenceRMS, 65.0)
+        let maxUtterance = max(2.5, min(chunkSeconds, 8.0))
+        self.meAcc = SpeechEndpointBuffer(
+            source: "me",
+            speechThreshold: threshold,
+            pauseSeconds: 0.50,
+            maxUtteranceSeconds: maxUtterance,
+            partialIntervalSeconds: 1.0,
+            sessionStart: sessionStart
+        )
+        self.roomAcc = SpeechEndpointBuffer(
+            source: "room",
+            speechThreshold: threshold,
+            pauseSeconds: 0.55,
+            maxUtteranceSeconds: maxUtterance,
+            partialIntervalSeconds: 1.2,
+            sessionStart: sessionStart
+        )
         super.init()
     }
 

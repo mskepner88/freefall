@@ -33,7 +33,7 @@ from .audio import Chunk
 from .config import MIN_TOKEN_LEN, MeetingConfig
 from .events import EventBus
 from .extract import ActionExtractor, classify_segment, is_probable_echo
-from .notes import MeetingNotes
+from .notes import MeetingNotes, format_timestamp
 from .queue import ActionQueue
 from .safety import SafetyChecker
 from .summary import generate_meeting_summary, write_summary_file
@@ -241,6 +241,26 @@ _PANEL_HTML = """<!doctype html>
     font-size: 13px;
   }
   .edit-form textarea { min-height: 64px; resize: vertical; }
+  #live-partial {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    color: var(--accent);
+    background: rgba(76, 154, 255, 0.08);
+    border: 1px solid rgba(76, 154, 255, 0.28);
+    border-radius: 6px;
+    padding: 6px 10px;
+    display: none;
+    white-space: pre-wrap;
+  }
+  #toast {
+    font-size: 12px;
+    color: var(--text);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    display: none;
+  }
   .empty { font-size: 13px; color: var(--muted); }
 </style>
 </head>
@@ -256,6 +276,7 @@ _PANEL_HTML = """<!doctype html>
 <main>
   <section>
     <h2>Actions &amp; Approvals</h2>
+    <div id="toast"></div>
     <div id="actions-list"><div class="empty">No actions yet.</div></div>
   </section>
   <section>
@@ -268,6 +289,7 @@ _PANEL_HTML = """<!doctype html>
     </div>
     <h2>Live Transcript</h2>
     <div id="notes-box">Waiting for speech...</div>
+    <div id="live-partial"></div>
     <h2>Safety Log</h2>
     <div id="safety-list"><div class="empty">No safety checks yet.</div></div>
   </section>
@@ -277,8 +299,38 @@ const actionsMap = new Map();
 const safetyLog = [];
 const openPreviews = new Map();
 const openEdits = new Set();
+const partials = { me: "", room: "" };
 let notesLines = [];
 let latestSummary = "";
+let toastTimer = null;
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.style.display = "block";
+  if (toastTimer) clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { el.style.display = "none"; }, 4500);
+}
+
+function linkifyOutput(text) {
+  const safe = esc(text);
+  return safe.replace(/(https?:\\/\\/[^\\s<]+)/g, '<a href="$1" target="_blank" rel="noopener" style="color:var(--accent)">$1</a>');
+}
+
+function renderPartial() {
+  const el = document.getElementById("live-partial");
+  const lines = [];
+  if (partials.me) lines.push(partials.me);
+  if (partials.room) lines.push(partials.room);
+  if (!lines.length) {
+    el.style.display = "none";
+    el.textContent = "";
+  } else {
+    el.style.display = "block";
+    el.textContent = lines.join("\\n");
+  }
+}
 
 function esc(s) {
   return String(s == null ? "" : s)
@@ -305,6 +357,7 @@ function renderActions() {
       ? `<span class="pill ${a.safety_verdict === 'allow' ? 'pill-ok' : (a.safety_verdict === 'refuse' ? 'pill-err' : 'pill-warn')}">safety: ${esc(a.safety_verdict)}</span>`
       : "";
     const err = a.error ? `<div class="card-meta">Note: ${esc(a.error)}</div>` : "";
+    const out = a.output ? `<div class="card-meta" style="color:var(--ok)">${linkifyOutput(a.output)}</div>` : "";
     const hasPreview = Boolean(a.draft_path || a.log_path);
     const previewText = openPreviews.get(a.id);
     const previewHtml = previewText != null ? `<div class="preview-box">${esc(previewText)}</div>` : "";
@@ -325,6 +378,7 @@ function renderActions() {
       ${waiting ? `<button class="reject" onclick="act(${a.id}, 'reject')">Reject</button>` : ""}
       ${waiting ? `<button onclick="toggleEdit(${a.id})">${editing ? "Close Edit" : "Edit"}</button>` : ""}
       ${hasPreview ? `<button onclick="togglePreview(${a.id}, ${Boolean(a.draft_path)})">${previewText != null ? "Hide Preview" : (a.draft_path ? "Preview Draft" : "View Log")}</button>` : ""}
+      ${a.draft_path ? `<button onclick="copyDraft(${a.id})">Copy Draft</button>` : ""}
     </div>`;
     return `<div class="card">
       <div class="card-head">
@@ -336,6 +390,7 @@ function renderActions() {
         </div>
       </div>
       ${a.details ? `<div class="card-details">${esc(a.details)}</div>` : ""}
+      ${out}
       ${err}
       ${btns}
       ${editHtml}
@@ -369,11 +424,30 @@ function renderSafety() {
 
 async function act(id, op) {
   openEdits.delete(id);
-  await fetch(`/actions/${id}/${op}`, {
+  const res = await fetch(`/actions/${id}/${op}`, {
     method: "POST",
     headers: { "X-Freefall-Panel": "1" },
     credentials: "same-origin"
   });
+  if (res.ok) {
+    const data = await res.json();
+    if (data.action) {
+      actionsMap.set(id, data.action);
+      renderActions();
+    }
+    if (data.note) showToast(data.note);
+  } else {
+    const err = await res.json().catch(() => ({}));
+    showToast(err.error || `Action failed (HTTP ${res.status})`);
+  }
+}
+
+async function copyDraft(id) {
+  const res = await fetch(`/actions/${id}/draft`, { credentials: "same-origin" });
+  if (res.ok && navigator.clipboard) {
+    await navigator.clipboard.writeText(await res.text());
+    showToast(`Copied draft #${id} to clipboard.`);
+  }
 }
 
 function toggleEdit(id) {
@@ -464,8 +538,19 @@ function connectEvents() {
   const es = new EventSource("/events");
   es.onopen = () => { pill.textContent = "live"; pill.className = "pill pill-ok"; };
   es.onerror = () => { pill.textContent = "reconnecting"; pill.className = "pill pill-warn"; };
+  es.addEventListener("partial", e => {
+    const d = JSON.parse(e.data);
+    if (d.source === "me" || d.source === "room") {
+      partials[d.source] = d.line || "";
+      renderPartial();
+    }
+  });
   es.addEventListener("segment", e => {
     const d = JSON.parse(e.data);
+    if (d.source === "me" || d.source === "room") {
+      partials[d.source] = "";
+      renderPartial();
+    }
     if (d.line) { notesLines.push(d.line); renderNotes(); }
   });
   es.addEventListener("action", e => {
@@ -533,7 +618,7 @@ class MeetingBrain:
         for existing in self.queue.list_actions(newest_first=False):
             self.extractor.remember_title(existing.title)
 
-        self._audio_q: queue.Queue[Chunk | None] = queue.Queue()
+        self._audio_q: queue.Queue[tuple[Chunk, bool] | None] = queue.Queue()
         self._state_lock = threading.RLock()
         self._extract_lock = threading.Lock()
         self._stop_event = threading.Event()
@@ -597,26 +682,42 @@ class MeetingBrain:
                 log.warning("end-of-meeting recap failed: %s", exc)
         self.event_bus.close()
 
-    def enqueue_audio(self, chunk: Chunk) -> None:
+    def enqueue_audio(self, chunk: Chunk, *, partial: bool = False) -> None:
         with self._state_lock:
             self._pending_audio += 1
-        self._audio_q.put(chunk)
+        self._audio_q.put((chunk, partial))
 
     def _audio_worker(self) -> None:
         while True:
-            chunk = self._audio_q.get()
-            if chunk is None:
+            item = self._audio_q.get()
+            if item is None:
                 self._audio_q.task_done()
                 return
+            chunk, is_partial = item
             try:
-                self.event_bus.publish("activity", {"state": "transcribing", "detail": f"{chunk.source} chunk"})
-                seg = self.transcriber.transcribe(chunk)
-                if seg is not None:
-                    self.process_segment(seg)
+                if is_partial:
+                    seg = self.transcriber.transcribe(chunk)
+                    if seg is not None:
+                        label = "Me (speaking)" if seg.source == "me" else "Room (speaking)"
+                        self.event_bus.publish(
+                            "partial",
+                            {
+                                "t": seg.t,
+                                "source": seg.source,
+                                "text": seg.text,
+                                "line": f"[{format_timestamp(seg.t)}] {label}: {seg.text}",
+                            },
+                        )
+                else:
+                    self.event_bus.publish("activity", {"state": "transcribing", "detail": f"{chunk.source} chunk"})
+                    seg = self.transcriber.transcribe(chunk)
+                    if seg is not None:
+                        self.process_segment(seg)
             except Exception as exc:
                 log.warning("meeting audio transcription failed: %s", exc)
             finally:
-                self.event_bus.publish("activity", {"state": "idle", "detail": ""})
+                if not is_partial:
+                    self.event_bus.publish("activity", {"state": "idle", "detail": ""})
                 with self._idle_cond:
                     self._pending_audio = max(0, self._pending_audio - 1)
                     if self._pending_audio == 0:
@@ -1039,7 +1140,13 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
                 return
-            self._send_json(HTTPStatus.OK, {"action": item.to_dict()})
+            note = ""
+            if op == "approve" and item.kind == "jira" and item.state == "draft_ready":
+                note = "No jira_command configured on brain; draft saved locally (use Copy Draft or configure jira_command)."
+            resp_body: dict[str, Any] = {"action": item.to_dict()}
+            if note:
+                resp_body["note"] = note
+            self._send_json(HTTPStatus.OK, resp_body)
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -1060,6 +1167,8 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
             return
         ptt_raw = (qs.get("ptt") or ["0"])[0].strip().lower()
         ptt = ptt_raw in ("1", "true", "yes")
+        partial_raw = (qs.get("partial") or ["0"])[0].strip().lower()
+        is_partial = partial_raw in ("1", "true", "yes")
 
         raw_len = self.headers.get("Content-Length")
         if raw_len is None:
@@ -1078,7 +1187,7 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
 
         body = self.rfile.read(content_len) if content_len > 0 else b""
         chunk = Chunk(source=source, t_start=t_val, pcm16_mono_16k=body, ptt=ptt)  # type: ignore[arg-type]
-        self.server.brain.enqueue_audio(chunk)
+        self.server.brain.enqueue_audio(chunk, partial=is_partial)
         self._send_json(HTTPStatus.ACCEPTED, {"queued": True})
 
 

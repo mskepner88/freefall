@@ -135,6 +135,7 @@ final class MeetingController: ObservableObject {
             let engine = AudioCaptureEngine(
                 mode: settings.audioMode,
                 chunkSeconds: settings.chunkSeconds,
+                silenceRMS: settings.silenceRMS,
                 isPTTActive: { [weak self] in self?.readPTTThreadSafe() ?? false },
                 onChunk: { [weak self] chunk in
                     Task { await self?.sendChunk(chunk) }

@@ -131,7 +131,7 @@ public final class BrainClient: @unchecked Sendable {
         if Date().timeIntervalSince(chunk.capturedAt) > 120.0 {
             return false
         }
-        if silenceRMS > 0 && !chunk.ptt && PCMResampler.rms(pcm16: chunk.pcm16) < silenceRMS {
+        if silenceRMS > 0 && !chunk.ptt && !chunk.isPartial && PCMResampler.rms(pcm16: chunk.pcm16) < silenceRMS {
             return false
         }
         var req = try makeRequest(
@@ -141,10 +141,17 @@ public final class BrainClient: @unchecked Sendable {
                 URLQueryItem(name: "source", value: chunk.source),
                 URLQueryItem(name: "t", value: String(format: "%.3f", chunk.tStart)),
                 URLQueryItem(name: "ptt", value: chunk.ptt ? "1" : "0"),
+                URLQueryItem(name: "partial", value: chunk.isPartial ? "1" : "0"),
             ]
         )
         req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
         req.httpBody = chunk.pcm16
+
+        if chunk.isPartial {
+            // Partials are best-effort live previews: never retry or stall finalized audio.
+            let (_, resp) = try await session.data(for: req)
+            return (resp as? HTTPURLResponse).map { (200..<300).contains($0.statusCode) } ?? false
+        }
 
         let backoffs: [UInt64] = [200_000_000, 500_000_000, 1_000_000_000]
         for attempt in 0...backoffs.count {
