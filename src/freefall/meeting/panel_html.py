@@ -556,6 +556,8 @@ PANEL_HTML = r"""<!doctype html>
   .session-item {
     display: flex;
     flex-direction: column;
+    align-items: flex-start;
+    width: 100%;
     gap: 5px;
     padding: 11px 12px;
     border-radius: 10px;
@@ -1674,8 +1676,13 @@ function connectEvents() {
     const d = JSON.parse(e.data);
     if (!d.state || d.state === "idle") {
       actEl.textContent = "Live";
+    } else if (d.detail) {
+      const text = d.detail.toLowerCase().startsWith(String(d.state).toLowerCase())
+        ? d.detail
+        : `${d.state}: ${d.detail}`;
+      actEl.textContent = text.charAt(0).toUpperCase() + text.slice(1);
     } else {
-      actEl.textContent = d.detail ? `${d.state}: ${d.detail}` : d.state;
+      actEl.textContent = String(d.state).charAt(0).toUpperCase() + String(d.state).slice(1);
     }
   });
   es.addEventListener("safety", e => {
