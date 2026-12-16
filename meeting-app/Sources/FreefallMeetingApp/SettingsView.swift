@@ -33,7 +33,7 @@ struct SettingsView: View {
                 }
             }
 
-            Section("Shared Bearer Token (macOS Keychain)") {
+            Section("Shared Bearer Token (~/.config/freefall/meeting.token)") {
                 HStack {
                     SecureField("32+ character token", text: $token)
                     Button("Generate") {
@@ -45,7 +45,7 @@ struct SettingsView: View {
                     }
                     .disabled(token.isEmpty)
                 }
-                Text("Stored in your login Keychain (never written to config.toml).")
+                Text("Stored owner-only (chmod 600) in ~/.config/freefall/meeting.token (never in config.toml).")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
