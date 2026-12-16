@@ -17,11 +17,11 @@ Google. It is also not sandboxed and can control any app once granted Accessibil
 It is acceptable on the work MacBook only under all of these conditions:
 
 1. Build from source at a reviewed commit of the fork (`scripts/install.sh`), never the upstream unsigned DMG, and never pull upstream changes without a fresh review.
-2. Use meeting mode only (this branch). It never acts and sends nothing off the Mac except to the configured local model endpoint (the Spark over the tailnet).
+2. Use meeting mode only (this branch). It never acts. The MacBook sends audio only to the brain on the Mac Studio over Tailscale; the Studio sends transcript text only to a model on itself (loopback).
 3. Use local speech-to-text (`whisper-local` on 127.0.0.1, or the on-device `whisper:turbo`/`parakeet:v3` models). No API keys saved in the app.
 4. Grant only Microphone and Screen Recording (needed for system audio). Do not grant Accessibility, Input Monitoring or Automation for meeting mode.
 5. Leave "Check for Updates" off and confirmations on.
-6. Confirm with Healio IT/security that a self-built, ad-hoc-signed app with Screen Recording and Microphone access is allowed on a managed work Mac, and that sending call content to a personal Spark is acceptable (open decision).
+6. Confirm with Healio IT/security that a self-built, ad-hoc-signed app with Screen Recording and Microphone access is allowed on a managed work Mac, and that keeping call audio, transcripts and notes on the Mac Studio (Dave's machine) is acceptable (open decision).
 
 ## Red flags (plain words)
 
