@@ -48,7 +48,8 @@ exec "$REPO_DIR/.venv/bin/freefall" meeting serve \\
   --port "$PORT" \\
   --stt "$STT" \\
   --llm-url http://127.0.0.1:11434/v1 \\
-  --llm-model "$MODEL"
+  --llm-model "$MODEL" \\
+  --speaker-id
 EOF
     chmod 700 "$WRAPPER"
 

@@ -160,10 +160,15 @@ struct MenuBarPopoverView: View {
                 }
                 .disabled(!controller.isRecording)
 
-                Button("Copy Recap") {
-                    controller.copyRecapToClipboard()
+                Button("Past Meetings") {
+                    controller.openPastMeetings()
                 }
-                .disabled(!controller.isRecording)
+
+                if controller.isRecording {
+                    Button("Recap") {
+                        controller.copyRecapToClipboard()
+                    }
+                }
 
                 Spacer()
 
@@ -179,7 +184,7 @@ struct MenuBarPopoverView: View {
             .font(.system(size: 12))
         }
         .padding(14)
-        .frame(width: 320)
+        .frame(width: 350)
     }
 
     private var subtitleText: String {

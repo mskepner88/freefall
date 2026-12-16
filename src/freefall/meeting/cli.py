@@ -37,6 +37,12 @@ def add_meeting_parser(subparsers) -> None:
     sv.add_argument("--coding-cli", choices=["claude", "codex", "cursor-agent"], help="coding CLI for coding actions")
     sv.add_argument("--coding-repo", help="local git repo clone for coding worktrees")
     sv.add_argument("--auto-start-coding", action="store_true", default=None, help="auto-start non-escalated coding")
+    sv.add_argument(
+        "--speaker-id", action="store_true", default=None, help="enable local ONNX Room speaker voiceprints"
+    )
+    sv.add_argument(
+        "--voices-path", help="path to persistent speaker voiceprints JSON (default ~/.config/freefall/voices.json)"
+    )
     sv.add_argument("--jira-project", help="default Jira project key, e.g. H5")
     sv.add_argument(
         "--jira-command",
@@ -124,6 +130,8 @@ def cmd_meeting_serve(args) -> int:
             "coding_cli",
             "coding_repo",
             "auto_start_coding",
+            "speaker_id",
+            "voices_path",
             "jira_project",
             "jira_command",
             "extract_every_seconds",

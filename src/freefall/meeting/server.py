@@ -21,12 +21,15 @@ import queue
 import socket
 import threading
 import time
+from dataclasses import replace
 from http import HTTPStatus
 from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, unquote, urlsplit
+
+import httpx
 
 from ..safety.meeting_lock import MeetingLock
 from .audio import Chunk
@@ -36,10 +39,9 @@ from .extract import ActionExtractor, classify_segment, is_probable_echo
 from .notes import MeetingNotes, format_timestamp
 from .queue import ActionQueue
 from .safety import SafetyChecker
+from .speakers import SpeakerRegistry
 from .summary import generate_meeting_summary, write_summary_file
 from .transcribe import Segment, Transcriber
-
-import httpx
 
 log = logging.getLogger(__name__)
 
@@ -261,6 +263,51 @@ _PANEL_HTML = """<!doctype html>
     padding: 8px 12px;
     display: none;
   }
+  .speaker-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+  }
+  .speaker-pill {
+    cursor: pointer;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .speaker-pill.named { border-color: rgba(46, 204, 113, 0.45); color: #8af2b3; }
+  .speaker-pill.anon { border-color: rgba(76, 154, 255, 0.45); color: var(--accent); }
+  .rename-row {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+  }
+  .rename-row input {
+    background: #0c0f13;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 4px 8px;
+    font-size: 12px;
+  }
+  .session-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 7px;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    cursor: pointer;
+    font-size: 12px;
+  }
+  .session-row:hover { filter: brightness(1.1); }
   .empty { font-size: 13px; color: var(--muted); }
 </style>
 </head>
@@ -268,6 +315,7 @@ _PANEL_HTML = """<!doctype html>
 <header>
   <h1>Freefall Meeting Mode (Never Acts)</h1>
   <div class="status-bar">
+    <button onclick="toggleHistory()">Past Meetings</button>
     <button onclick="generateSummary()">Recap</button>
     <span id="activity-text">idle</span>
     <span id="conn-pill" class="pill pill-accent">connecting</span>
@@ -280,6 +328,23 @@ _PANEL_HTML = """<!doctype html>
     <div id="actions-list"><div class="empty">No actions yet.</div></div>
   </section>
   <section>
+    <div id="history-section" style="display:none; flex-direction:column; gap:8px;">
+      <div class="card-head">
+        <h2>Past Meetings</h2>
+        <button onclick="toggleHistory()">Close</button>
+      </div>
+      <div id="history-list" style="display:flex; flex-direction:column; gap:6px; max-height:180px; overflow-y:auto;"></div>
+      <div id="history-detail" style="display:none; flex-direction:column; gap:6px;">
+        <div class="card-head">
+          <span id="history-detail-title" class="card-meta"></span>
+          <div class="btn-row" style="margin:0">
+            <button onclick="copyHistoryField('summary')">Copy Recap</button>
+            <button onclick="copyHistoryField('notes')">Copy Notes</button>
+          </div>
+        </div>
+        <div id="history-detail-box" class="preview-box"></div>
+      </div>
+    </div>
     <div id="summary-section" style="display:none; flex-direction:column; gap:8px;">
       <div class="card-head">
         <h2>Meeting Recap</h2>
@@ -287,7 +352,17 @@ _PANEL_HTML = """<!doctype html>
       </div>
       <div id="summary-box" class="preview-box"></div>
     </div>
-    <h2>Live Transcript</h2>
+    <div class="card-head">
+      <h2>Live Transcript</h2>
+      <span id="session-label" class="card-meta"></span>
+    </div>
+    <div id="speakers-bar" class="speaker-bar" style="display:none"></div>
+    <div id="rename-row" class="rename-row">
+      <span id="rename-prompt" class="card-meta"></span>
+      <input id="rename-input" placeholder="e.g. Linda or Chuck" onkeydown="if(event.key==='Enter')submitRename()">
+      <button class="approve" onclick="submitRename()">Save Voice</button>
+      <button onclick="cancelRename()">Cancel</button>
+    </div>
     <div id="notes-box">Waiting for speech...</div>
     <div id="live-partial"></div>
     <h2>Safety Log</h2>
@@ -302,6 +377,9 @@ const openEdits = new Set();
 const partials = { me: "", room: "" };
 let notesLines = [];
 let latestSummary = "";
+let sessionSpeakers = [];
+let renameTarget = null;
+let selectedHistory = null;
 let toastTimer = null;
 
 function showToast(msg) {
@@ -334,7 +412,7 @@ function renderPartial() {
 
 function esc(s) {
   return String(s == null ? "" : s)
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 function stateClass(st) {
@@ -513,15 +591,114 @@ async function generateSummary() {
 async function copySummary() {
   if (latestSummary && navigator.clipboard) {
     await navigator.clipboard.writeText(latestSummary);
+    showToast("Meeting recap copied to clipboard.");
+  }
+}
+
+function renderSpeakers() {
+  const bar = document.getElementById("speakers-bar");
+  if (!sessionSpeakers.length) {
+    bar.style.display = "none";
+    return;
+  }
+  bar.style.display = "flex";
+  bar.innerHTML = '<span class="card-meta">Voices (click to name):</span>' + sessionSpeakers.map(sp => {
+    const cls = sp.enrolled ? "named" : "anon";
+    return `<button class="speaker-pill ${cls}" onclick="startRename('${esc(sp.name)}')">${esc(sp.name)}</button>`;
+  }).join("");
+}
+
+function startRename(label) {
+  renameTarget = label;
+  document.getElementById("rename-prompt").textContent = `Name "${label}":`;
+  const inp = document.getElementById("rename-input");
+  inp.value = label.startsWith("Speaker ") ? "" : label;
+  document.getElementById("rename-row").style.display = "flex";
+  inp.focus();
+}
+
+function cancelRename() {
+  renameTarget = null;
+  document.getElementById("rename-row").style.display = "none";
+}
+
+async function submitRename() {
+  if (!renameTarget) return;
+  const newName = (document.getElementById("rename-input").value || "").trim();
+  if (!newName) return;
+  const res = await fetch("/speakers/rename", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Freefall-Panel": "1" },
+    credentials: "same-origin",
+    body: JSON.stringify({ from: renameTarget, to: newName })
+  });
+  if (res.ok) {
+    showToast(`Saved voiceprint "${newName}" and updated transcript.`);
+    cancelRename();
+    await bootstrap();
+  } else {
+    const err = await res.json().catch(() => ({}));
+    showToast(err.error || "Could not rename speaker.");
+  }
+}
+
+async function toggleHistory() {
+  const sec = document.getElementById("history-section");
+  if (sec.style.display === "flex") {
+    sec.style.display = "none";
+    return;
+  }
+  sec.style.display = "flex";
+  const listEl = document.getElementById("history-list");
+  listEl.innerHTML = '<div class="empty">Loading past meetings...</div>';
+  const res = await fetch("/sessions", { credentials: "same-origin" });
+  if (!res.ok) {
+    listEl.innerHTML = '<div class="empty">Could not load sessions.</div>';
+    return;
+  }
+  const data = await res.json();
+  const sessions = data.sessions || [];
+  if (!sessions.length) {
+    listEl.innerHTML = '<div class="empty">No recorded meetings yet.</div>';
+    return;
+  }
+  listEl.innerHTML = sessions.map(s => {
+    const badge = s.current ? '<span class="pill pill-ok">current</span>' : (s.has_summary ? '<span class="pill pill-accent">recap</span>' : '');
+    return `<div class="session-row" onclick="loadHistorySession('${esc(s.id)}')">
+      <span>${esc(s.id)}</span>
+      <span>${badge} <span class="card-meta">${s.action_count} actions</span></span>
+    </div>`;
+  }).join("");
+}
+
+async function loadHistorySession(id) {
+  const res = await fetch(`/sessions/${encodeURIComponent(id)}`, { credentials: "same-origin" });
+  if (!res.ok) return;
+  selectedHistory = await res.json();
+  document.getElementById("history-detail").style.display = "flex";
+  document.getElementById("history-detail-title").textContent = `Session ${id}`;
+  const combined = (selectedHistory.summary ? selectedHistory.summary + "\\n---\\n\\n" : "") + (selectedHistory.notes || "(no notes)");
+  document.getElementById("history-detail-box").textContent = combined;
+}
+
+async function copyHistoryField(field) {
+  if (!selectedHistory || !navigator.clipboard) return;
+  const text = selectedHistory[field] || "";
+  if (text) {
+    await navigator.clipboard.writeText(text);
+    showToast(`Copied ${field} for ${selectedHistory.id}.`);
   }
 }
 
 async function bootstrap() {
-  const [aRes, nRes] = await Promise.all([
+  const [aRes, nRes, spRes, hRes] = await Promise.all([
     fetch("/actions", { credentials: "same-origin" }),
-    fetch("/notes", { credentials: "same-origin" })
+    fetch("/notes", { credentials: "same-origin" }),
+    fetch("/speakers", { credentials: "same-origin" }),
+    fetch("/health", { credentials: "same-origin" })
   ]);
   if (aRes.ok) {
+    actionsMap.clear();
     const data = await aRes.json();
     for (const a of (data.actions || [])) actionsMap.set(a.id, a);
     renderActions();
@@ -530,6 +707,16 @@ async function bootstrap() {
     const data = await nRes.json();
     notesLines = data.lines || [];
     renderNotes();
+  }
+  if (spRes.ok) {
+    const data = await spRes.json();
+    sessionSpeakers = data.session || [];
+    renderSpeakers();
+  }
+  if (hRes.ok) {
+    const data = await hRes.json();
+    const lbl = document.getElementById("session-label");
+    if (lbl && data.session) lbl.textContent = data.session;
   }
 }
 
@@ -552,6 +739,24 @@ function connectEvents() {
       renderPartial();
     }
     if (d.line) { notesLines.push(d.line); renderNotes(); }
+    if (d.speaker) {
+      fetch("/speakers", { credentials: "same-origin" })
+        .then(r => r.ok ? r.json() : null)
+        .then(data => { if (data) { sessionSpeakers = data.session || []; renderSpeakers(); } });
+    }
+  });
+  es.addEventListener("speakers", e => {
+    const d = JSON.parse(e.data);
+    if (d.session) { sessionSpeakers = d.session; renderSpeakers(); }
+    if (d.renamed) {
+      fetch("/notes", { credentials: "same-origin" })
+        .then(r => r.ok ? r.json() : null)
+        .then(data => { if (data) { notesLines = data.lines || []; renderNotes(); } });
+    }
+  });
+  es.addEventListener("session", () => {
+    partials.me = ""; partials.room = ""; renderPartial();
+    bootstrap();
   });
   es.addEventListener("action", e => {
     const a = JSON.parse(e.data);
@@ -567,7 +772,10 @@ function connectEvents() {
   });
 }
 
-bootstrap().then(connectEvents);
+bootstrap().then(() => {
+  connectEvents();
+  if (window.location.hash === "#history") toggleHistory();
+});
 </script>
 </body>
 </html>
@@ -585,12 +793,17 @@ class MeetingBrain:
         extractor: ActionExtractor | None = None,
         safety_checker: SafetyChecker | None = None,
         event_bus: EventBus | None = None,
+        speaker_registry: SpeakerRegistry | None = None,
         session_dir: str | Path | None = None,
         coding_cli_binary: str | None = None,
     ):
         self.config = config
+        self._coding_cli_binary = coding_cli_binary
         self.event_bus = event_bus or EventBus()
         self.transcriber = transcriber or Transcriber(config.stt)
+        self.speaker_registry: SpeakerRegistry | None = speaker_registry
+        if self.speaker_registry is None and config.speaker_id:
+            self.speaker_registry = SpeakerRegistry(voices_path=config.voices_path or None)
         self.notes = MeetingNotes(config.resolved_notes_dir(), session_dir=session_dir)
         self.safety_checker = safety_checker or SafetyChecker(
             llm_base_url=config.llm_base_url,
@@ -640,8 +853,137 @@ class MeetingBrain:
             return
         self._started = True
         self.transcriber.preload()
+        if self.speaker_registry is not None:
+            self.speaker_registry.preload()
         self._audio_thread.start()
         self._extract_thread.start()
+
+    def start_new_session(self) -> dict[str, Any]:
+        """Finish any previous session with segments and roll over to a fresh timestamped folder."""
+        self.flush(timeout=15.0)
+        had_segments = self.notes.segment_count() > 0
+        had_actions = bool(self.queue.list_actions(newest_first=False))
+        if had_segments:
+            self.notes.close()
+            if not (self.notes.session_dir / "summary.md").is_file():
+                try:
+                    self.generate_summary(timeout=httpx.Timeout(10.0, connect=1.0))
+                except Exception as exc:
+                    log.warning("session rollover summary failed: %s", exc)
+
+        old_empty_dir: Path | None = None
+        with self._state_lock:
+            old_notes = self.notes
+            old_queue = self.queue
+            old_queue.shutdown(wait=True)
+            if not had_segments and not had_actions:
+                old_empty_dir = old_notes.session_dir
+
+            self.notes = MeetingNotes(self.config.resolved_notes_dir())
+            self.extractor = ActionExtractor(
+                llm_base_url=self.config.llm_base_url,
+                llm_model=self.config.llm_model,
+                llm_key=self.config.resolve_llm_key(),
+                wake_word=self.config.wake_word,
+                reasoning_effort=self.config.reasoning_effort,
+            )
+            self.queue = ActionQueue(
+                self.notes.session_dir,
+                config=self.config,
+                event_bus=self.event_bus,
+                safety_checker=self.safety_checker,
+                on_action_created=self._on_action_created,
+                coding_cli_binary=self._coding_cli_binary,
+            )
+            self._unextracted_segments = 0
+            self._pending_commands.clear()
+            if self.speaker_registry is not None:
+                self.speaker_registry.reset_session()
+            sid = self.notes.session_dir.name
+            new_dir = self.notes.session_dir
+
+        if old_empty_dir is not None and old_empty_dir != new_dir:
+            try:
+                for child in old_empty_dir.iterdir():
+                    if child.is_file() and child.name in ("notes.md", "actions.jsonl"):
+                        child.unlink(missing_ok=True)
+                old_empty_dir.rmdir()
+            except OSError:
+                pass
+
+        self.event_bus.publish("session", {"session": sid})
+        return {"session": sid, "notes_dir": str(new_dir)}
+
+    def finish_session(self) -> dict[str, Any]:
+        """Flush pending audio/extraction, mark `Meeting ended`, and generate `summary.md`."""
+        self.flush(timeout=20.0)
+        self.notes.close()
+        summary = ""
+        if self.notes.segment_count() > 0:
+            summary = self.generate_summary(timeout=httpx.Timeout(20.0, connect=1.0))
+        return {"session": self.notes.session_dir.name, "summary": summary}
+
+    def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
+        base = self.config.resolved_notes_dir()
+        if not base.is_dir():
+            return []
+        current_name = self.notes.session_dir.name
+        rows: list[dict[str, Any]] = []
+        for entry in sorted(base.iterdir(), key=lambda p: p.name, reverse=True):
+            if not entry.is_dir() or entry.name.startswith("."):
+                continue
+            notes_file = entry / "notes.md"
+            summary_file = entry / "summary.md"
+            journal_file = entry / "actions.jsonl"
+            if not notes_file.is_file() and entry.name != current_name:
+                continue
+            action_count = 0
+            if journal_file.is_file():
+                for ln in journal_file.read_text(encoding="utf-8").splitlines():
+                    if '"op": "create"' in ln or '"op":"create"' in ln:
+                        action_count += 1
+            rows.append(
+                {
+                    "id": entry.name,
+                    "current": entry.name == current_name,
+                    "has_notes": notes_file.is_file(),
+                    "has_summary": summary_file.is_file(),
+                    "action_count": action_count,
+                    "bytes": notes_file.stat().st_size if notes_file.is_file() else 0,
+                }
+            )
+            if len(rows) >= limit:
+                break
+        return rows
+
+    def get_session_detail(self, session_id: str) -> dict[str, Any] | None:
+        clean = (session_id or "").strip()
+        if not clean or "/" in clean or "\\" in clean or clean in (".", "..") or ".." in clean:
+            return None
+        base = self.config.resolved_notes_dir().resolve()
+        target = (base / clean).resolve()
+        if target.parent != base or not target.is_dir():
+            return None
+        notes_file = target / "notes.md"
+        summary_file = target / "summary.md"
+        notes_text = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else ""
+        summary_text = summary_file.read_text(encoding="utf-8") if summary_file.is_file() else ""
+        return {
+            "id": clean,
+            "notes": notes_text,
+            "summary": summary_text,
+            "current": clean == self.notes.session_dir.name,
+        }
+
+    def rename_speaker(self, old_label: str, new_name: str) -> dict[str, Any]:
+        if self.speaker_registry is None:
+            self.speaker_registry = SpeakerRegistry(voices_path=self.config.voices_path or None)
+        res = self.speaker_registry.rename(old_label, new_name, persist=True)
+        replaced = self.notes.rename_speaker(res["from"], res["to"])
+        res["replaced_lines"] = replaced
+        speakers_state = self.speaker_registry.list_speakers()
+        self.event_bus.publish("speakers", {"renamed": res, **speakers_state})
+        return {**res, **speakers_state}
 
     def generate_summary(self, *, timeout: float | httpx.Timeout = 30.0) -> str:
         """Generate and persist `summary.md` in the session directory."""
@@ -712,6 +1054,13 @@ class MeetingBrain:
                     self.event_bus.publish("activity", {"state": "transcribing", "detail": f"{chunk.source} chunk"})
                     seg = self.transcriber.transcribe(chunk)
                     if seg is not None:
+                        if seg.source == "room" and self.speaker_registry is not None:
+                            try:
+                                sp = self.speaker_registry.identify(chunk.pcm16_mono_16k)
+                                if sp:
+                                    seg = replace(seg, speaker=sp)
+                            except Exception as exc:
+                                log.warning("speaker identification failed: %s", exc)
                         self.process_segment(seg)
             except Exception as exc:
                 log.warning("meeting audio transcription failed: %s", exc)
@@ -735,6 +1084,7 @@ class MeetingBrain:
             {
                 "t": segment.t,
                 "source": segment.source,
+                "speaker": segment.speaker,
                 "text": segment.text,
                 "ptt": segment.ptt,
                 "line": line,
@@ -849,6 +1199,8 @@ class MeetingBrain:
             return {
                 "ok": True,
                 "idle": self.is_idle(),
+                "session": self.notes.session_dir.name,
+                "speaker_id": self.speaker_registry is not None,
                 "pending_audio": self._pending_audio,
                 "active_workers": self.queue.active_workers(),
                 "extracting": self._extracting,
@@ -963,8 +1315,10 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
                 if not hmac.compare_digest(tok, self.server.token):
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid token"})
                     return
+                view = (qs.get("view") or [""])[0].strip().lower()
+                location = "/panel#history" if view == "history" else "/panel"
                 self.send_response(HTTPStatus.FOUND)
-                self.send_header("Location", "/panel")
+                self.send_header("Location", location)
                 self.send_header("Set-Cookie", f"{COOKIE_NAME}={self.server.token}; HttpOnly; SameSite=Strict; Path=/")
                 self.send_header("Content-Length", "0")
                 self.end_headers()
@@ -992,6 +1346,25 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/summary":
             self._send_json(HTTPStatus.OK, {"summary": self.server.brain.read_summary()})
+            return
+
+        if path == "/sessions":
+            self._send_json(HTTPStatus.OK, {"sessions": self.server.brain.list_sessions()})
+            return
+
+        if path.startswith("/sessions/"):
+            sid = unquote(path[len("/sessions/") :])
+            detail = self.server.brain.get_session_detail(sid)
+            if detail is None:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "session not found"})
+                return
+            self._send_json(HTTPStatus.OK, detail)
+            return
+
+        if path == "/speakers":
+            reg = self.server.brain.speaker_registry
+            data = reg.list_speakers() if reg is not None else {"enrolled": [], "session": []}
+            self._send_json(HTTPStatus.OK, {"enabled": reg is not None, **data})
             return
 
         if path == "/events":
@@ -1087,6 +1460,61 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
         if path == "/summary":
             text = self.server.brain.generate_summary()
             self._send_json(HTTPStatus.OK, {"summary": text})
+            return
+
+        if path == "/session/new":
+            info = self.server.brain.start_new_session()
+            self._send_json(HTTPStatus.OK, info)
+            return
+
+        if path == "/session/end":
+            info = self.server.brain.finish_session()
+            self._send_json(HTTPStatus.OK, info)
+            return
+
+        if path == "/speakers/rename":
+            raw_len = int(self.headers.get("Content-Length") or 0)
+            if raw_len <= 0 or raw_len > 8192:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid rename body size"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"})
+                return
+            if not isinstance(payload, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "body must be JSON object"})
+                return
+            old_lbl = payload.get("from")
+            new_lbl = payload.get("to")
+            if not isinstance(old_lbl, str) or not isinstance(new_lbl, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "fields 'from' and 'to' must be strings"})
+                return
+            try:
+                res = self.server.brain.rename_speaker(old_lbl, new_lbl)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/speakers/forget":
+            raw_len = int(self.headers.get("Content-Length") or 0)
+            if raw_len <= 0 or raw_len > 4096:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid body size"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"})
+                return
+            name = payload.get("name") if isinstance(payload, dict) else None
+            if not isinstance(name, str) or not name.strip():
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "field 'name' must be a non-empty string"})
+                return
+            reg = self.server.brain.speaker_registry
+            removed = reg.forget(name) if reg is not None else False
+            self._send_json(HTTPStatus.OK, {"removed": removed, "name": name.strip()})
             return
 
         route = self._parse_action_route(path)

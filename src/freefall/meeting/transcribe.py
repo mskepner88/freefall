@@ -19,6 +19,7 @@ class Segment:
     source: Literal["me", "room"]
     text: str
     ptt: bool = False
+    speaker: str | None = None
 
 
 class Transcriber:

@@ -9,6 +9,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 
@@ -89,12 +90,52 @@ class MeetingNotes:
         clean = _clean_single_line(segment.text)
         if not clean:
             return ""
-        label = "Me" if segment.source == "me" else "Room"
+        if segment.source == "me":
+            label = "Me"
+        else:
+            label = _clean_single_line(segment.speaker) if segment.speaker else "Room"
         line = f"[{format_timestamp(segment.t)}] {label}: {clean}"
         with self._lock:
             self._segments.append(segment)
             self._append_line(line)
         return line
+
+    def rename_speaker(self, old_label: str, new_name: str) -> int:
+        """Retroactively rename a speaker label in `notes.md` and in-memory segments."""
+        old_clean = _clean_single_line(old_label)
+        new_clean = _clean_single_line(new_name)
+        if not old_clean or not new_clean or old_clean == new_clean:
+            return 0
+        old_token = f"] {old_clean}: "
+        new_token = f"] {new_clean}: "
+        replaced = 0
+        with self._lock:
+            updated_segments: list[Segment] = []
+            for seg in self._segments:
+                if seg.source == "room" and (seg.speaker or "Room") == old_clean:
+                    updated_segments.append(replace(seg, speaker=new_clean))
+                else:
+                    updated_segments.append(seg)
+            self._segments = updated_segments
+
+            if self.notes_path.is_file():
+                lines = self.notes_path.read_text(encoding="utf-8").splitlines()
+                new_lines: list[str] = []
+                for ln in lines:
+                    if old_token in ln:
+                        new_lines.append(ln.replace(old_token, new_token, 1))
+                        replaced += 1
+                    else:
+                        new_lines.append(ln)
+                if replaced > 0:
+                    tmp = self.notes_path.with_suffix(".tmp")
+                    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write("\n".join(new_lines) + "\n")
+                        fh.flush()
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, self.notes_path)
+        return replaced
 
     def append_action(self, action_id: int, kind: str, title: str, t: float | None = None) -> str:
         clean_title = _clean_single_line(title)

@@ -180,6 +180,13 @@ final class MeetingCoreTests: XCTestCase {
         await fulfillment(of: [gotSegment], timeout: 5.0)
         let notes = try await client.fetchNotes()
         XCTAssertTrue(notes.contains { $0.contains("Me: hello from swift") }, "notes: \(notes)")
+
+        // Session lifecycle + history bootstrap URL
+        let historyURL = client.panelBootstrapURL(view: "history")
+        XCTAssertTrue(historyURL.absoluteString.contains("view=history"))
+        let nextSession = try await client.startNewSession()
+        XCTAssertFalse(nextSession.isEmpty)
+        _ = try await client.endSession()
     }
 
     func testSpeechEndpointBufferEmitsPartialsAndFinalizesOnPause() {

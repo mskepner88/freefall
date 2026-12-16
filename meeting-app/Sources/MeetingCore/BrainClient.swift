@@ -100,9 +100,13 @@ public final class BrainClient: @unchecked Sendable {
         self.session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
     }
 
-    public func panelBootstrapURL() -> URL {
+    public func panelBootstrapURL(view: String? = nil) -> URL {
         var comps = URLComponents(url: baseURL.appendingPathComponent("panel"), resolvingAgainstBaseURL: false)!
-        comps.queryItems = [URLQueryItem(name: "token", value: token)]
+        var items = [URLQueryItem(name: "token", value: token)]
+        if let view, !view.isEmpty {
+            items.append(URLQueryItem(name: "view", value: view))
+        }
+        comps.queryItems = items
         return comps.url!
     }
 
@@ -218,6 +222,24 @@ public final class BrainClient: @unchecked Sendable {
         let req = try makeRequest(path: "flush", method: "POST")
         let (data, resp) = try await session.data(for: req)
         try ensureOK(resp, data)
+    }
+
+    @discardableResult
+    public func startNewSession() async throws -> String {
+        struct Wrapper: Decodable { let session: String }
+        let req = try makeRequest(path: "session/new", method: "POST")
+        let (data, resp) = try await session.data(for: req)
+        try ensureOK(resp, data)
+        return try JSONDecoder().decode(Wrapper.self, from: data).session
+    }
+
+    @discardableResult
+    public func endSession() async throws -> String {
+        struct Wrapper: Decodable { let summary: String }
+        let req = try makeRequest(path: "session/end", method: "POST")
+        let (data, resp) = try await session.data(for: req)
+        try ensureOK(resp, data)
+        return try JSONDecoder().decode(Wrapper.self, from: data).summary
     }
 
     public func generateSummary() async throws -> String {

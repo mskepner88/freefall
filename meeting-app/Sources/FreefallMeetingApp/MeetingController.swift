@@ -20,6 +20,8 @@ final class MeetingController: ObservableObject {
 
     private var tunnel: SSHTunnelManager?
     private var brainClient: BrainClient?
+    private var idleTunnel: SSHTunnelManager?
+    private var idleClient: BrainClient?
     private var sseClient: SSEStreamClient?
     private var audioEngine: AudioCaptureEngine?
     private var elapsedTimer: Timer?
@@ -80,6 +82,7 @@ final class MeetingController: ObservableObject {
 
     func startMeeting() async {
         guard !isRecording && !isConnecting else { return }
+        closeIdleConnection()
         lastError = nil
         statusMessage = nil
 
@@ -112,6 +115,7 @@ final class MeetingController: ObservableObject {
 
             let client = try BrainClient(baseURL: baseURL, token: token, silenceRMS: settings.silenceRMS)
             _ = try await client.checkHealth()
+            _ = try? await client.startNewSession()
             self.brainClient = client
 
             let initialActions = (try? await client.fetchActions()) ?? []
@@ -179,12 +183,14 @@ final class MeetingController: ObservableObject {
             await engine.stop()
         }
         if let client = brainClient {
-            try? await client.flush()
+            if (try? await client.endSession()) == nil {
+                try? await client.flush()
+            }
             await pollEmailDrafts()
         }
         await cleanupSession()
         activityText = "Idle"
-        statusMessage = "Meeting stopped. Notes saved on Mac Studio."
+        statusMessage = "Meeting stopped. Notes & recap saved on Mac Studio."
         onStatusChanged?()
     }
 
@@ -278,12 +284,71 @@ final class MeetingController: ObservableObject {
         }
     }
 
+    func shutdown() async {
+        await stopMeeting()
+        closeIdleConnection()
+    }
+
+    private func closeIdleConnection() {
+        idleClient?.invalidate()
+        idleClient = nil
+        idleTunnel?.stop()
+        idleTunnel = nil
+    }
+
     func openLivePanel() {
         guard let client = brainClient else {
             lastError = "Start a meeting first to open the live panel."
             return
         }
         onOpenPanelRequested?(client.panelBootstrapURL())
+    }
+
+    func openPastMeetings() {
+        if let client = brainClient {
+            onOpenPanelRequested?(client.panelBootstrapURL(view: "history"))
+            return
+        }
+        lastError = nil
+        guard let token = KeychainTokenStore.readToken(), token.count >= 32 else {
+            lastError = "Set your 32+ character meeting token in Settings first."
+            return
+        }
+        statusMessage = "Connecting to Mac Studio for past meetings..."
+        Task {
+            if let existing = idleClient, (try? await existing.checkHealth()) != nil {
+                self.statusMessage = nil
+                self.onOpenPanelRequested?(existing.panelBootstrapURL(view: "history"))
+                return
+            }
+            closeIdleConnection()
+            do {
+                let baseURL: URL
+                switch settings.connectionMode {
+                case .sshTunnel:
+                    let mgr = SSHTunnelManager(sshHost: settings.sshHost, remotePort: settings.remotePort)
+                    let url = try await Task.detached(priority: .userInitiated) {
+                        try mgr.start(timeoutSeconds: 8.0)
+                    }.value
+                    self.idleTunnel = mgr
+                    baseURL = url
+                case .direct:
+                    guard let url = URL(string: settings.directServerURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                        throw BrainClientError.invalidURL
+                    }
+                    baseURL = url
+                }
+                let client = try BrainClient(baseURL: baseURL, token: token, silenceRMS: settings.silenceRMS)
+                _ = try await client.checkHealth()
+                self.idleClient = client
+                self.statusMessage = nil
+                self.onOpenPanelRequested?(client.panelBootstrapURL(view: "history"))
+            } catch {
+                closeIdleConnection()
+                self.statusMessage = nil
+                self.lastError = "Could not load past meetings: \(error.localizedDescription)"
+            }
+        }
     }
 
     func openScreenRecordingSettings() {

@@ -255,7 +255,12 @@ class ActionExtractor:
     def _build_user_prompt(self, segments: list[Segment], commands: list[tuple[Segment, str]]) -> str:
         lines = []
         for seg in segments:
-            label = "Me" if seg.source == "me" else "Room"
+            if seg.source == "me":
+                label = "Me"
+            elif seg.speaker:
+                label = f"Room ({seg.speaker})"
+            else:
+                label = "Room"
             lines.append(f"[{format_timestamp(seg.t)}] {label}: {seg.text}")
         parts = ["Transcript context (Room lines are context only; non-command lines yield proposals only):"]
         parts.append("\n".join(lines))

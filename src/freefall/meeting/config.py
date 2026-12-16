@@ -72,6 +72,8 @@ class MeetingConfig:
     extract_every_seconds: int = 60
     context_minutes: int = 10
     wake_word: str = "freefall"
+    speaker_id: bool = False
+    voices_path: str = ""
 
     # Brain: server bind
     host: str = ""

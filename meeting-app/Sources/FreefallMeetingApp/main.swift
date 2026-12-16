@@ -25,7 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onOpenSettings: { [weak self] in self?.settingsController.open() },
             onQuit: { [weak self] in
                 Task {
-                    await self?.controller.stopMeeting()
+                    await self?.controller.shutdown()
                     NSApp.terminate(nil)
                 }
             }
@@ -58,7 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 },
                 onQuit: { [weak self] in
                     Task {
-                        await self?.controller.stopMeeting()
+                        await self?.controller.shutdown()
                         NSApp.terminate(nil)
                     }
                 }
@@ -119,7 +119,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationWillTerminate(_ notification: Notification) {
         let sem = DispatchSemaphore(value: 0)
         Task {
-            await controller.stopMeeting()
+            await controller.shutdown()
             sem.signal()
         }
         _ = sem.wait(timeout: .now() + 2.0)
