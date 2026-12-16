@@ -35,6 +35,7 @@ from ..redact import error_text, redact
 from ..safety.acting import AgentActing, LockUnavailable
 from ..safety import egress
 from ..safety.gate import TypedLine
+from ..safety.meeting_lock import REFUSAL_MESSAGE as MEETING_REFUSAL, MeetingLock
 from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
@@ -371,6 +372,8 @@ class Session:
             future.set_result(value)
 
     def validate_mode(self, mode):
+        if MeetingLock.active() and mode in ("drive", "background"):
+            raise ValueError(MEETING_REFUSAL)
         if mode not in MODES or mode not in self.modes:
             raise ValueError("mode unavailable on this client")
         if mode == "drive" and not self.consent:
@@ -1093,7 +1096,10 @@ class Session:
 
     def start_instant(self, text, intent, mode=None, decider=None, user=False):
         """Run an instant command as a task of its own (src/freefall/instant.py)."""
-        self.mode = mode or self.mode
+        target_mode = mode or self.mode
+        if MeetingLock.active() and target_mode in ("drive", "background"):
+            raise ValueError(MEETING_REFUSAL)
+        self.mode = target_mode
         t = self.tasks.add(text, activate=True)
         if user:
             self.user_tasks.add(t.id)
