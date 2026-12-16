@@ -3,6 +3,13 @@ import Foundation
 import MeetingCore
 import SwiftUI
 
+private final class AtomicDouble: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Double = 0.0
+    func set(_ v: Double) { lock.lock(); value = v; lock.unlock() }
+    func get() -> Double { lock.lock(); defer { lock.unlock() }; return value }
+}
+
 @MainActor
 final class MeetingController: ObservableObject {
     @Published var settings: MeetingSettings
@@ -35,8 +42,7 @@ final class MeetingController: ObservableObject {
 
     private let pttLock = NSLock()
     private var pttFlag = false
-    private let micLevelLock = NSLock()
-    private var latestMicLevel: Double = 0.0
+    private let latestMicLevel = AtomicDouble()
 
     var onStatusChanged: (() -> Void)?
     var onOpenPanelRequested: ((URL) -> Void)?
@@ -98,12 +104,9 @@ final class MeetingController: ObservableObject {
 
     private func speakWhisper(_ text: String) {
         let dev = settings.whisperOutputDevice
-        earPlayer.whisper(text, outputDeviceName: dev, isMicQuiet: { [weak self] in
-            guard let self else { return true }
-            self.micLevelLock.lock()
-            let lvl = self.latestMicLevel
-            self.micLevelLock.unlock()
-            return lvl < 0.08
+        let micBox = self.latestMicLevel
+        earPlayer.whisper(text, outputDeviceName: dev, isMicQuiet: {
+            micBox.get() < 0.08
         })
     }
 
@@ -205,15 +208,12 @@ final class MeetingController: ObservableObject {
                 onChunk: { [weak self] chunk in
                     Task { await self?.sendChunk(chunk) }
                 },
-                onMicLevel: { [weak self] lvl in
-                    guard let self else { return }
-                    self.micLevelLock.lock()
-                    self.latestMicLevel = lvl
-                    self.micLevelLock.unlock()
+                onMicLevel: { [weak self, micBox = self.latestMicLevel, player = self.earPlayer] lvl in
+                    micBox.set(lvl)
                     if lvl > 0.22 {
-                        self.earPlayer.stop()
+                        player.stop()
                     }
-                    Task { @MainActor in self.micLevel = lvl }
+                    Task { @MainActor in self?.micLevel = lvl }
                 }
             )
             let warning = try await engine.start()

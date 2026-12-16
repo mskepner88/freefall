@@ -55,10 +55,13 @@ final class EarCoachAudioPlayer: @unchecked Sendable {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            var cfName: CFString = "" as CFString
-            var nameSize = UInt32(MemoryLayout<CFString>.size)
-            if AudioObjectGetPropertyData(id, &nameAddr, 0, nil, &nameSize, &cfName) == noErr {
-                let s = (cfName as String).trimmingCharacters(in: .whitespacesAndNewlines)
+            var cfName: Unmanaged<CFString>?
+            var nameSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            let status = withUnsafeMutablePointer(to: &cfName) { ptr in
+                AudioObjectGetPropertyData(id, &nameAddr, 0, nil, &nameSize, ptr)
+            }
+            if status == noErr, let unmanaged = cfName {
+                let s = (unmanaged.takeUnretainedValue() as String).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !s.isEmpty && !names.contains(s) {
                     names.append(s)
                 }

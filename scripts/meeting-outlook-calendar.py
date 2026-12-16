@@ -49,11 +49,21 @@ def _load_env_file(path: Path) -> dict[str, str]:
 
 def _get_json(url: str, headers: dict[str, str], timeout: float = 15.0) -> dict[str, Any]:
     req = urllib.request.Request(url, headers=headers, method="GET")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-        if not isinstance(data, dict):
-            raise RuntimeError("expected JSON object")
-        return data
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+            if not isinstance(data, dict):
+                raise RuntimeError("expected JSON object")
+            return data
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="ignore")
+        try:
+            err_obj = json.loads(body)
+            if isinstance(err_obj, dict) and err_obj.get("error"):
+                raise RuntimeError(str(err_obj["error"])) from None
+        except json.JSONDecodeError:
+            pass
+        raise RuntimeError(f"HTTP {exc.code}: {body[:160] or exc.reason}") from None
 
 
 def _parse_iso_utc(raw: str) -> datetime | None:
