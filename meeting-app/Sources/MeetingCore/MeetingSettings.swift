@@ -37,6 +37,8 @@ public struct MeetingSettings: Equatable, Sendable {
     public var silenceRMS: Double
     public var showFloatingPill: Bool
     public var detectMeetingApps: Bool
+    public var coachMode: String
+    public var whisperOutputDevice: String
 
     public init(
         connectionMode: ConnectionMode = .sshTunnel,
@@ -47,7 +49,9 @@ public struct MeetingSettings: Equatable, Sendable {
         chunkSeconds: Double = 5.0,
         silenceRMS: Double = 50.0,
         showFloatingPill: Bool = true,
-        detectMeetingApps: Bool = true
+        detectMeetingApps: Bool = true,
+        coachMode: String = "off",
+        whisperOutputDevice: String = ""
     ) {
         self.connectionMode = connectionMode
         self.sshHost = sshHost
@@ -58,6 +62,8 @@ public struct MeetingSettings: Equatable, Sendable {
         self.silenceRMS = silenceRMS
         self.showFloatingPill = showFloatingPill
         self.detectMeetingApps = detectMeetingApps
+        self.coachMode = coachMode
+        self.whisperOutputDevice = whisperOutputDevice
     }
 
     private enum Keys {
@@ -70,6 +76,8 @@ public struct MeetingSettings: Equatable, Sendable {
         static let silenceRMS = "meeting.silenceRMS"
         static let showFloatingPill = "meeting.showFloatingPill"
         static let detectMeetingApps = "meeting.detectMeetingApps"
+        static let coachMode = "meeting.coachMode"
+        static let whisperOutputDevice = "meeting.whisperOutputDevice"
     }
 
     public static func load(from defaults: UserDefaults = .standard) -> MeetingSettings {
@@ -103,6 +111,12 @@ public struct MeetingSettings: Equatable, Sendable {
         if defaults.object(forKey: Keys.detectMeetingApps) != nil {
             s.detectMeetingApps = defaults.bool(forKey: Keys.detectMeetingApps)
         }
+        if let cm = defaults.string(forKey: Keys.coachMode), !cm.isEmpty {
+            s.coachMode = cm
+        }
+        if let dev = defaults.string(forKey: Keys.whisperOutputDevice) {
+            s.whisperOutputDevice = dev
+        }
         return s
     }
 
@@ -116,6 +130,8 @@ public struct MeetingSettings: Equatable, Sendable {
         defaults.set(silenceRMS, forKey: Keys.silenceRMS)
         defaults.set(showFloatingPill, forKey: Keys.showFloatingPill)
         defaults.set(detectMeetingApps, forKey: Keys.detectMeetingApps)
+        defaults.set(coachMode, forKey: Keys.coachMode)
+        defaults.set(whisperOutputDevice, forKey: Keys.whisperOutputDevice)
     }
 }
 

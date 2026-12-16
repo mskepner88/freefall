@@ -669,6 +669,71 @@ PANEL_HTML = r"""<!doctype html>
   details.safety-box summary::-webkit-details-marker { display: none; }
   details.safety-box[open] summary { margin-bottom: 10px; color: var(--text); }
 
+  /* Up Next Calendar Strip & Coach Bar */
+  .cal-strip {
+    display: none;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding: 10px 14px;
+    border-radius: var(--radius);
+    background: var(--surface);
+    border: 1px solid var(--border);
+  }
+  .cal-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .cal-drawer {
+    display: none;
+    flex-direction: column;
+    gap: 7px;
+    width: 100%;
+    padding-top: 10px;
+    border-top: 1px solid var(--border);
+  }
+  .cal-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: var(--radius-sm);
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    flex-wrap: wrap;
+  }
+  .coach-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    border-radius: 10px;
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+  }
+  .cue-bubble {
+    display: none;
+    padding: 9px 12px;
+    border-radius: 9px;
+    background: var(--accent-bg);
+    border: 1px solid var(--accent-border);
+    color: #dbeafe;
+    font-size: 13px;
+  }
+  .suggest-row {
+    display: none;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    width: 100%;
+  }
+
   .empty-state {
     padding: 26px 18px;
     text-align: center;
@@ -724,6 +789,19 @@ PANEL_HTML = r"""<!doctype html>
 
 <!-- TAB 1: LIVE MEETING -->
 <main id="view-live" class="view active">
+  <div id="calendar-strip" class="cal-strip">
+    <div class="cal-left">
+      <span id="cal-badge" class="pill pill-accent">Up Next</span>
+      <span id="cal-title" style="font-weight:600; font-size:13.5px;"></span>
+      <span id="cal-meta" class="card-meta"></span>
+    </div>
+    <div class="btn-row">
+      <a id="cal-join" href="#" target="_blank" rel="noopener" style="display:none; text-decoration:none;"><button class="primary sm" type="button">Join Call</button></a>
+      <button id="cal-toggle-btn" class="sm" type="button" onclick="toggleCalendarDrawer()">Schedule</button>
+    </div>
+    <div id="cal-drawer" class="cal-drawer"></div>
+  </div>
+
   <div class="live-grid">
     <section class="panel">
       <div class="panel-head">
@@ -741,6 +819,7 @@ PANEL_HTML = r"""<!doctype html>
         <select id="rename-merge-select" onchange="onMergePick()" style="display:none"></select>
         <button class="approve sm" onclick="submitRename()">Save Voice</button>
         <button class="sm" onclick="cancelRename()">Cancel</button>
+        <div id="rename-suggestions" class="suggest-row"></div>
       </div>
 
       <div id="notes-box" class="transcript-scroll"></div>
@@ -759,7 +838,34 @@ PANEL_HTML = r"""<!doctype html>
         <div id="summary-box" class="md"></div>
       </div>
 
-      <div class="panel-head">
+      <div class="coach-bar">
+        <div class="btn-row">
+          <span class="card-meta" style="font-weight:600; color:var(--text-soft);">Earbuds Coach</span>
+          <select id="coach-mode-select" onchange="setCoachMode(this.value)" style="padding:4px 8px; font-size:12px;">
+            <option value="off">Off (Silent)</option>
+            <option value="fact">Fact Corrections</option>
+            <option value="ask">Sharp Questions</option>
+            <option value="serious">Executive Producer</option>
+            <option value="funny">Dry Wit</option>
+            <option value="story">Story Opener</option>
+          </select>
+        </div>
+        <button class="sm" type="button" onclick="nudgeCoach()">Whisper a Line</button>
+      </div>
+      <div id="latest-cue" class="cue-bubble"></div>
+
+      <div id="factcheck-section" style="display:flex; flex-direction:column; gap:8px;">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-title">Live Fact Checks</h2>
+            <div class="panel-sub">Flags verifiable claims and contradictions in real time</div>
+          </div>
+          <span id="factcheck-count" class="pill">0</span>
+        </div>
+        <div id="factcheck-list" class="stack"></div>
+      </div>
+
+      <div class="panel-head" style="padding-top:4px; border-top:1px solid var(--border);">
         <div>
           <h2 class="panel-title">Actions &amp; Drafts</h2>
           <div class="panel-sub">Nothing runs without your approval</div>
@@ -855,6 +961,11 @@ let notesLines = [];
 let latestSummary = "";
 let sessionSpeakers = [];
 let enrolledSpeakers = [];
+let suggestedAttendees = [];
+let calendarState = { enabled: false, events: [], active: null };
+let factChecks = [];
+let coachMode = "off";
+let latestCue = null;
 let sessionsCache = [];
 let currentSessionId = "";
 let renameTarget = null;
@@ -1401,8 +1512,24 @@ function startRename(label) {
   } else {
     sel.style.display = "none";
   }
+  const sugRow = document.getElementById("rename-suggestions");
+  if (sugRow) {
+    if (suggestedAttendees.length) {
+      sugRow.style.display = "flex";
+      sugRow.innerHTML = '<span class="card-meta">From Outlook invite:</span>' + suggestedAttendees.slice(0, 8).map(name =>
+        `<button type="button" class="sm" onclick="quickPickSpeakerName('${esc(name)}')">${esc(name)}</button>`
+      ).join("");
+    } else {
+      sugRow.style.display = "none";
+    }
+  }
   document.getElementById("rename-row").style.display = "flex";
   inp.focus();
+}
+
+function quickPickSpeakerName(name) {
+  document.getElementById("rename-input").value = name;
+  submitRename();
 }
 
 function onMergePick() {
@@ -1491,6 +1618,174 @@ async function refreshNotes() {
   }
 }
 
+/* Fact Checks, Coach & Outlook Calendar */
+function verdictClass(v) {
+  if (v === "verified") return "pill-ok";
+  if (v === "correction") return "pill-err";
+  return "pill-warn";
+}
+
+function verdictLabel(v) {
+  if (v === "correction") return "Correction";
+  if (v === "contradiction") return "Contradiction";
+  if (v === "caveat") return "Caveat";
+  if (v === "verified") return "Verified";
+  return v || "";
+}
+
+function renderFactChecks() {
+  const countEl = document.getElementById("factcheck-count");
+  const listEl = document.getElementById("factcheck-list");
+  if (!listEl) return;
+  countEl.textContent = String(factChecks.length);
+  if (!factChecks.length) {
+    listEl.innerHTML = '<div class="card-meta">Listening for concrete claims to verify...</div>';
+    return;
+  }
+  listEl.innerHTML = factChecks.slice(0, 8).map(fc => `
+    <div class="card" style="padding:10px 12px;">
+      <div class="card-head">
+        <span class="card-meta" style="font-weight:600; color:var(--text-soft);">${esc(fc.speaker)}: "${esc(fc.claim)}"</span>
+        <span class="pill ${verdictClass(fc.verdict)}">${esc(verdictLabel(fc.verdict))}</span>
+      </div>
+      <div class="md" style="font-size:13px">${renderMarkdown(fc.check)}</div>
+      ${fc.whisper ? `<div class="card-meta" style="color:#93c5fd;">Say: "${esc(fc.whisper)}"</div>` : ""}
+    </div>
+  `).join("");
+}
+
+function renderCoach() {
+  const sel = document.getElementById("coach-mode-select");
+  if (sel) sel.value = coachMode || "off";
+  const el = document.getElementById("latest-cue");
+  if (!el) return;
+  if (latestCue && latestCue.text) {
+    el.style.display = "block";
+    el.innerHTML = `<strong>Whisper (${esc(latestCue.mode || "coach")}):</strong> ${esc(latestCue.text)}`;
+  } else {
+    el.style.display = "none";
+  }
+}
+
+async function setCoachMode(mode) {
+  const res = await fetch("/coach/mode", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Freefall-Panel": "1" },
+    credentials: "same-origin",
+    body: JSON.stringify({ mode })
+  });
+  if (res.ok) {
+    const data = await res.json();
+    coachMode = data.mode || mode;
+    renderCoach();
+    showToast(coachMode === "off" ? "Earbuds coach muted." : `Earbuds coach set to "${coachMode}".`);
+  }
+}
+
+async function nudgeCoach() {
+  showToast("Thinking of a line...");
+  const res = await fetch("/coach/nudge", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Freefall-Panel": "1" },
+    credentials: "same-origin",
+    body: JSON.stringify({})
+  });
+  if (res.ok) {
+    const data = await res.json();
+    if (data.cue) {
+      latestCue = data.cue;
+      renderCoach();
+    } else {
+      showToast("Need a little more conversation first.");
+    }
+  }
+}
+
+function formatEventTime(iso) {
+  if (!iso) return "";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "";
+  return dt.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
+function renderCalendar() {
+  const strip = document.getElementById("calendar-strip");
+  if (!strip) return;
+  const events = (calendarState && calendarState.events) || [];
+  if (!calendarState.enabled || !events.length) {
+    strip.style.display = "none";
+    return;
+  }
+  strip.style.display = "flex";
+  const featured = calendarState.active || events[0];
+  const badge = document.getElementById("cal-badge");
+  const titleEl = document.getElementById("cal-title");
+  const metaEl = document.getElementById("cal-meta");
+  const joinEl = document.getElementById("cal-join");
+
+  if (featured.is_now) {
+    badge.textContent = "Now";
+    badge.className = "pill pill-ok";
+  } else if (featured.minutes_until <= 15 && featured.minutes_until >= 0) {
+    badge.textContent = `In ${featured.minutes_until}m`;
+    badge.className = "pill pill-warn";
+  } else {
+    badge.textContent = formatEventTime(featured.start) || "Up Next";
+    badge.className = "pill pill-accent";
+  }
+  titleEl.textContent = featured.title || "Upcoming Meeting";
+  const attCount = featured.attendee_count || (featured.attendees || []).length;
+  const timeRange = [formatEventTime(featured.start), formatEventTime(featured.end)].filter(Boolean).join(" - ");
+  metaEl.textContent = [timeRange, attCount ? `${attCount} people` : ""].filter(Boolean).join(" • ");
+
+  if (featured.conference_url) {
+    joinEl.href = featured.conference_url;
+    joinEl.style.display = "inline-flex";
+  } else {
+    joinEl.style.display = "none";
+  }
+
+  const drawer = document.getElementById("cal-drawer");
+  drawer.innerHTML = events.slice(0, 8).map(ev => {
+    const isActive = calendarState.active && calendarState.active.id === ev.id;
+    const names = (ev.attendees || []).slice(0, 4).map(a => a.name).join(", ");
+    return `<div class="cal-row">
+      <div>
+        <div style="font-weight:600; font-size:13px;">${esc(ev.title)} ${isActive ? '<span class="pill pill-ok" style="margin-left:6px">Active Context</span>' : ""}</div>
+        <div class="card-meta">${esc(formatEventTime(ev.start))} - ${esc(formatEventTime(ev.end))}${names ? " • " + esc(names) : ""}</div>
+      </div>
+      <div class="btn-row">
+        ${ev.conference_url ? `<a href="${esc(ev.conference_url)}" target="_blank" rel="noopener" style="text-decoration:none;"><button class="sm" type="button">Join</button></a>` : ""}
+        ${!isActive ? `<button class="sm" type="button" onclick="bindCalendarEvent('${esc(ev.id)}')">Use as Context</button>` : ""}
+      </div>
+    </div>`;
+  }).join("");
+}
+
+function toggleCalendarDrawer() {
+  const drawer = document.getElementById("cal-drawer");
+  drawer.style.display = drawer.style.display === "flex" ? "none" : "flex";
+}
+
+async function bindCalendarEvent(eventId) {
+  const res = await fetch("/calendar/active", {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Freefall-Panel": "1" },
+    credentials: "same-origin",
+    body: JSON.stringify({ event_id: eventId })
+  });
+  if (res.ok) {
+    calendarState = await res.json();
+    suggestedAttendees = (calendarState.active && calendarState.active.attendees)
+      ? calendarState.active.attendees.map(a => a.name)
+      : [];
+    renderCalendar();
+    const lbl = document.getElementById("session-label");
+    if (lbl && calendarState.active) lbl.textContent = `${calendarState.active.title} • ${formatSessionTitle(currentSessionId)}`;
+    showToast("Linked Outlook meeting & attendees.");
+  }
+}
+
 /* Past Meetings Browser */
 async function loadSessionsList() {
   const res = await fetch("/sessions", { credentials: "same-origin" });
@@ -1535,7 +1830,8 @@ function renderSessionsList() {
     if (s.action_count > 0) pills.push(`<span class="pill">${s.action_count} action${s.action_count === 1 ? "" : "s"}</span>`);
     if (s.line_count > 0) pills.push(`<span class="card-meta">${s.line_count} line${s.line_count === 1 ? "" : "s"}</span>`);
     return `<button type="button" class="session-item ${selected ? "selected" : ""}" onclick="loadHistorySession('${esc(s.id)}')">
-      <span class="session-date">${esc(formatSessionTitle(s.id))}</span>
+      <span class="session-date">${esc(s.title || formatSessionTitle(s.id))}</span>
+      ${s.title ? `<span class="card-meta">${esc(formatSessionTitle(s.id))}</span>` : ""}
       ${s.preview ? `<span class="session-preview">${esc(s.preview)}</span>` : '<span class="session-preview">Empty session</span>'}
       <span class="session-meta">${pills.join("")}</span>
     </button>`;
@@ -1549,8 +1845,11 @@ async function loadHistorySession(id) {
   historyMode = selectedHistory.summary ? "summary" : "notes";
   document.getElementById("history-empty").style.display = "none";
   document.getElementById("history-detail").style.display = "flex";
-  document.getElementById("history-detail-title").textContent = formatSessionTitle(selectedHistory.id);
-  document.getElementById("history-detail-sub").textContent = selectedHistory.id + (selectedHistory.current ? " (Active session)" : "");
+  document.getElementById("history-detail-title").textContent = selectedHistory.title || formatSessionTitle(selectedHistory.id);
+  document.getElementById("history-detail-sub").textContent =
+    (selectedHistory.title ? formatSessionTitle(selectedHistory.id) + " • " : "") +
+    selectedHistory.id +
+    (selectedHistory.current ? " (Active session)" : "");
   document.getElementById("btn-copy-recap").style.display = selectedHistory.summary ? "inline-flex" : "none";
   renderSessionsList();
   renderHistoryDetail();
@@ -1590,12 +1889,15 @@ async function copyHistoryField(field) {
 
 /* Bootstrap & SSE */
 async function bootstrap() {
-  const [aRes, nRes, spRes, hRes, sRes] = await Promise.all([
+  const [aRes, nRes, spRes, hRes, sRes, fcRes, cRes, calRes] = await Promise.all([
     fetch("/actions", { credentials: "same-origin" }),
     fetch("/notes", { credentials: "same-origin" }),
     fetch("/speakers", { credentials: "same-origin" }),
     fetch("/health", { credentials: "same-origin" }),
-    fetch("/sessions", { credentials: "same-origin" })
+    fetch("/sessions", { credentials: "same-origin" }),
+    fetch("/factchecks", { credentials: "same-origin" }),
+    fetch("/coach", { credentials: "same-origin" }),
+    fetch("/calendar/upcoming", { credentials: "same-origin" })
   ]);
   if (aRes.ok) {
     actionsMap.clear();
@@ -1612,13 +1914,18 @@ async function bootstrap() {
     const data = await spRes.json();
     sessionSpeakers = data.session || [];
     enrolledSpeakers = data.enrolled || [];
+    suggestedAttendees = data.suggested_names || [];
     renderSpeakers();
   }
   if (hRes.ok) {
     const data = await hRes.json();
     currentSessionId = data.session || "";
     const lbl = document.getElementById("session-label");
-    if (lbl && currentSessionId) lbl.textContent = formatSessionTitle(currentSessionId);
+    if (lbl && currentSessionId) {
+      lbl.textContent = data.session_title
+        ? `${data.session_title} • ${formatSessionTitle(currentSessionId)}`
+        : formatSessionTitle(currentSessionId);
+    }
   }
   if (sRes.ok) {
     const data = await sRes.json();
@@ -1629,6 +1936,24 @@ async function bootstrap() {
       badge.style.display = "inline-block";
       badge.textContent = String(recordedCount);
     }
+  }
+  if (fcRes.ok) {
+    const data = await fcRes.json();
+    factChecks = data.factchecks || [];
+    renderFactChecks();
+  }
+  if (cRes.ok) {
+    const data = await cRes.json();
+    coachMode = data.mode || "off";
+    latestCue = (data.cues && data.cues.length) ? data.cues[0] : null;
+    renderCoach();
+  }
+  if (calRes.ok) {
+    calendarState = await calRes.json();
+    if (!suggestedAttendees.length && calendarState.active && calendarState.active.attendees) {
+      suggestedAttendees = calendarState.active.attendees.map(a => a.name);
+    }
+    renderCalendar();
   }
   renderSafety();
 }
@@ -1684,6 +2009,25 @@ function connectEvents() {
     } else {
       actEl.textContent = String(d.state).charAt(0).toUpperCase() + String(d.state).slice(1);
     }
+  });
+  es.addEventListener("factcheck", e => {
+    const fc = JSON.parse(e.data);
+    if (fc && fc.id != null) {
+      factChecks = [fc, ...factChecks.filter(x => x.id !== fc.id)];
+      renderFactChecks();
+    }
+  });
+  es.addEventListener("coach", e => {
+    const d = JSON.parse(e.data);
+    if (d && d.mode) { coachMode = d.mode; renderCoach(); }
+  });
+  es.addEventListener("cue", e => {
+    const c = JSON.parse(e.data);
+    if (c && c.text) { latestCue = c; renderCoach(); }
+  });
+  es.addEventListener("calendar", e => {
+    calendarState = JSON.parse(e.data);
+    renderCalendar();
   });
   es.addEventListener("safety", e => {
     safetyLog.push(JSON.parse(e.data));

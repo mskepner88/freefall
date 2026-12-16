@@ -10,6 +10,7 @@ struct SettingsView: View {
     @State private var testStatus: String = ""
     @State private var isTesting = false
     @State private var savedNote = false
+    @State private var outputDevices: [String] = EarCoachAudioPlayer.listOutputDevices()
 
     init(controller: MeetingController) {
         self.controller = controller
@@ -68,6 +69,34 @@ struct SettingsView: View {
                 Toggle("Prompt when Zoom / Teams call starts", isOn: $draft.detectMeetingApps)
             }
 
+            Section("Earbuds Whisper Coach (Powerbeats / Open-Ear)") {
+                Picker("Whisper Output", selection: $draft.whisperOutputDevice) {
+                    Text("System Default").tag("")
+                    ForEach(outputDevices, id: \.self) { dev in
+                        Text(dev).tag(dev)
+                    }
+                }
+                Picker("Default Coach Mode", selection: $draft.coachMode) {
+                    Text("Off (Visual Fact Checks Only)").tag("off")
+                    Text("Fact Corrections Only").tag("fact")
+                    Text("Sharp Follow-up Questions").tag("ask")
+                    Text("Executive Producer").tag("serious")
+                    Text("Dry Wit").tag("funny")
+                    Text("Story Opener").tag("story")
+                }
+                HStack {
+                    Button("Refresh Devices") {
+                        outputDevices = EarCoachAudioPlayer.listOutputDevices()
+                    }
+                    Button("Test Earbuds") {
+                        controller.testWhisperOutput(deviceName: draft.whisperOutputDevice)
+                    }
+                }
+                Text("Select your Powerbeats or open-ear buds here to receive private whispers while your Mac or Omni mic listens to the room.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
             HStack {
                 Button(isTesting ? "Testing..." : "Test Connection") {
                     isTesting = true
@@ -108,6 +137,6 @@ struct SettingsView: View {
         }
         .formStyle(.grouped)
         .padding(8)
-        .frame(width: 480, height: 470)
+        .frame(width: 500, height: 610)
     }
 }

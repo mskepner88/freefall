@@ -43,6 +43,17 @@ def add_meeting_parser(subparsers) -> None:
     sv.add_argument(
         "--voices-path", help="path to persistent speaker voiceprints JSON (default ~/.config/freefall/voices.json)"
     )
+    sv.add_argument("--factcheck", action="store_true", default=None, help="enable real-time local fact checking")
+    sv.add_argument(
+        "--coach-mode",
+        choices=["off", "fact", "ask", "serious", "funny", "story"],
+        help="initial Cue-style earpiece coach mode (default off)",
+    )
+    sv.add_argument(
+        "--calendar-command",
+        nargs="+",
+        help="read-only helper command printing upcoming calendar events JSON",
+    )
     sv.add_argument("--jira-project", help="default Jira project key, e.g. H5")
     sv.add_argument(
         "--jira-command",
@@ -132,6 +143,9 @@ def cmd_meeting_serve(args) -> int:
             "auto_start_coding",
             "speaker_id",
             "voices_path",
+            "factcheck",
+            "coach_mode",
+            "calendar_command",
             "jira_project",
             "jira_command",
             "extract_every_seconds",

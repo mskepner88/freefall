@@ -1,3 +1,4 @@
+import AppKit
 import MeetingCore
 import SwiftUI
 
@@ -22,6 +23,43 @@ struct MenuBarPopoverView: View {
                     label: controller.isRecording ? controller.elapsedFormatted : (controller.isConnecting ? "Connecting" : "Ready"),
                     color: controller.isRecording ? .green : (controller.isConnecting ? .orange : .secondary)
                 )
+            }
+
+            // Up Next Outlook meeting card
+            if let nextEvent = controller.upcomingMeetings.first {
+                HStack(alignment: .center, spacing: 8) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 5) {
+                            Text(nextEvent.isNow ? "NOW" : (nextEvent.minutesUntil <= 15 && nextEvent.minutesUntil >= 0 ? "IN \(nextEvent.minutesUntil)M" : "UP NEXT"))
+                                .font(.system(size: 9, weight: .bold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(nextEvent.isNow ? Color.green.opacity(0.18) : Color.accentColor.opacity(0.16))
+                                .foregroundStyle(nextEvent.isNow ? .green : .accentColor)
+                                .clipShape(Capsule())
+                            if nextEvent.attendeeCount > 0 {
+                                Text("\(nextEvent.attendeeCount) people")
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Text(nextEvent.title)
+                            .font(.system(size: 12, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    if let url = URL(string: nextEvent.conferenceURL), !nextEvent.conferenceURL.isEmpty {
+                        Button("Join") {
+                            NSWorkspace.shared.open(url)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+                .padding(8)
+                .background(Color.primary.opacity(0.04))
+                .clipShape(RoundedRectangle(cornerRadius: 8))
+                .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.primary.opacity(0.1), lineWidth: 1))
             }
 
             // Primary Start / Stop CTA
@@ -49,6 +87,54 @@ struct MenuBarPopoverView: View {
             .disabled(controller.isConnecting)
 
             if controller.isRecording {
+                // Earbuds Coach quick switcher
+                HStack(spacing: 6) {
+                    Image(systemName: controller.coachMode == "off" ? "ear.badge.waveform" : "ear")
+                        .font(.system(size: 11))
+                        .foregroundStyle(controller.coachMode == "off" ? Color.secondary : Color.accentColor)
+                    Picker("Coach", selection: Binding(
+                        get: { controller.coachMode },
+                        set: { controller.setCoachMode($0) }
+                    )) {
+                        Text("Earbuds Off").tag("off")
+                        Text("Fact Checks").tag("fact")
+                        Text("Sharp Ask").tag("ask")
+                        Text("Producer").tag("serious")
+                        Text("Dry Wit").tag("funny")
+                        Text("Story").tag("story")
+                    }
+                    .labelsHidden()
+                    .controlSize(.small)
+                    Spacer()
+                    Button("Whisper") {
+                        controller.nudgeCoach()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                if let fc = controller.latestFactCheck {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack {
+                            Text("Fact Check")
+                                .font(.system(size: 10, weight: .bold))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text(fc.verdict.uppercased())
+                                .font(.system(size: 9, weight: .bold))
+                                .foregroundStyle(fc.verdict == "verified" ? .green : (fc.verdict == "correction" ? .red : .orange))
+                        }
+                        Text(fc.check)
+                            .font(.system(size: 11))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.04))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color.primary.opacity(0.1), lineWidth: 1))
+                }
+
                 // Silent Command (PTT) toggle
                 Button {
                     controller.togglePTT()

@@ -19,6 +19,7 @@ STT="${FREEFALL_MEETING_STT:-parakeet:v3}"
 PORT="${FREEFALL_MEETING_PORT:-8790}"
 JIRA_PROJECT="${FREEFALL_MEETING_JIRA_PROJECT:-H5}"
 JIRA_ENV_FILE="$HOME/.config/freefall/jira.env"
+CALENDAR_ENV_FILE="$HOME/.config/freefall/calendar.env"
 
 case "${1:-status}" in
   install)
@@ -38,18 +39,26 @@ case "${1:-status}" in
 export FREEFALL_MEETING_JIRA_COMMAND='[\"$REPO_DIR/.venv/bin/python\",\"$REPO_DIR/scripts/meeting-jira-create.py\",\"--project\",\"{project}\",\"--title\",\"{title}\",\"--details\",\"{details}\"]'"
     fi
 
+    CALENDAR_EXPORTS=""
+    if [ -f "$CALENDAR_ENV_FILE" ]; then
+      chmod 600 "$CALENDAR_ENV_FILE"
+      CALENDAR_EXPORTS="export FREEFALL_MEETING_CALENDAR_COMMAND='[\"$REPO_DIR/.venv/bin/python\",\"$REPO_DIR/scripts/meeting-outlook-calendar.py\"]'"
+    fi
+
     cat > "$WRAPPER" <<EOF
 #!/bin/sh
 set -eu
 export FREEFALL_MEETING_TOKEN="\$(tr -d '\r\n' < "$TOKEN_FILE")"
 $JIRA_EXPORTS
+$CALENDAR_EXPORTS
 exec "$REPO_DIR/.venv/bin/freefall" meeting serve \\
   --host 127.0.0.1 \\
   --port "$PORT" \\
   --stt "$STT" \\
   --llm-url http://127.0.0.1:11434/v1 \\
   --llm-model "$MODEL" \\
-  --speaker-id
+  --speaker-id \\
+  --factcheck
 EOF
     chmod 700 "$WRAPPER"
 

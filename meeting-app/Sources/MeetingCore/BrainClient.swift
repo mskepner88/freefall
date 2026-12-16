@@ -42,6 +42,56 @@ public struct BrainHealth: Codable, Equatable, Sendable {
     }
 }
 
+public struct CalendarAttendee: Codable, Equatable, Sendable {
+    public let name: String
+    public let email: String?
+    public let organizer: Bool?
+}
+
+public struct CalendarEvent: Codable, Identifiable, Equatable, Sendable {
+    public let id: String
+    public let title: String
+    public let start: String
+    public let end: String
+    public let attendees: [CalendarAttendee]
+    public let attendeeCount: Int
+    public let conferenceURL: String
+    public let location: String
+    public let isNow: Bool
+    public let minutesUntil: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id, title, start, end, attendees, location
+        case attendeeCount = "attendee_count"
+        case conferenceURL = "conference_url"
+        case isNow = "is_now"
+        case minutesUntil = "minutes_until"
+    }
+}
+
+public struct CalendarUpcoming: Codable, Equatable, Sendable {
+    public let enabled: Bool
+    public let events: [CalendarEvent]
+    public let active: CalendarEvent?
+    public let error: String?
+}
+
+public struct FactCheckItem: Codable, Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let speaker: String
+    public let verdict: String
+    public let claim: String
+    public let check: String
+    public let whisper: String?
+}
+
+public struct CoachCueEvent: Codable, Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let mode: String
+    public let kind: String
+    public let text: String
+}
+
 public struct SSEMessage: Sendable {
     public let id: Int?
     public let event: String
@@ -248,6 +298,38 @@ public final class BrainClient: @unchecked Sendable {
         let (data, resp) = try await session.data(for: req)
         try ensureOK(resp, data)
         return try JSONDecoder().decode(Wrapper.self, from: data).summary
+    }
+
+    public func fetchUpcomingCalendar(refresh: Bool = false) async throws -> CalendarUpcoming {
+        let req = try makeRequest(
+            path: "calendar/upcoming",
+            query: refresh ? [URLQueryItem(name: "refresh", value: "1")] : []
+        )
+        let (data, resp) = try await session.data(for: req)
+        try ensureOK(resp, data)
+        return try JSONDecoder().decode(CalendarUpcoming.self, from: data)
+    }
+
+    @discardableResult
+    public func setCoachMode(_ mode: String) async throws -> String {
+        struct Wrapper: Decodable { let mode: String }
+        var req = try makeRequest(path: "coach/mode", method: "POST")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: ["mode": mode])
+        let (data, resp) = try await session.data(for: req)
+        try ensureOK(resp, data)
+        return try JSONDecoder().decode(Wrapper.self, from: data).mode
+    }
+
+    public func nudgeCoach(mode: String? = nil) async throws -> CoachCueEvent? {
+        struct Wrapper: Decodable { let cue: CoachCueEvent? }
+        var req = try makeRequest(path: "coach/nudge", method: "POST")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let body: [String: Any] = mode.map { ["mode": $0] } ?? [:]
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, resp) = try await session.data(for: req)
+        try ensureOK(resp, data)
+        return try JSONDecoder().decode(Wrapper.self, from: data).cue
     }
 
     /// Download any approved email drafts to a mode-0600 `.eml` file, open locally via `openDraft`, and mark `done`.

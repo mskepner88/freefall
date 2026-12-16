@@ -14,6 +14,10 @@ final class MeetingController: ObservableObject {
     @Published var activityText: String = "Idle"
     @Published var sseConnected = false
     @Published var actions: [MeetingAction] = []
+    @Published var upcomingMeetings: [CalendarEvent] = []
+    @Published var latestFactCheck: FactCheckItem?
+    @Published var latestCue: CoachCueEvent?
+    @Published var coachMode: String = "off"
     @Published var lastError: String?
     @Published var statusMessage: String?
     @Published var needsScreenRecordingPermission = false
@@ -24,18 +28,24 @@ final class MeetingController: ObservableObject {
     private var idleClient: BrainClient?
     private var sseClient: SSEStreamClient?
     private var audioEngine: AudioCaptureEngine?
+    private let earPlayer = EarCoachAudioPlayer()
     private var elapsedTimer: Timer?
     private var emailPollTimer: Timer?
     private var sessionStart: Date?
 
     private let pttLock = NSLock()
     private var pttFlag = false
+    private let micLevelLock = NSLock()
+    private var latestMicLevel: Double = 0.0
 
     var onStatusChanged: (() -> Void)?
     var onOpenPanelRequested: ((URL) -> Void)?
 
     init() {
-        self.settings = MeetingSettings.load()
+        let loaded = MeetingSettings.load()
+        self.settings = loaded
+        self.coachMode = loaded.coachMode
+        Task { await self.refreshUpcomingMeetings() }
     }
 
     var waitingActions: [MeetingAction] {
@@ -50,7 +60,51 @@ final class MeetingController: ObservableObject {
 
     func saveSettings(_ updated: MeetingSettings) {
         self.settings = updated
+        self.coachMode = updated.coachMode
         updated.save()
+    }
+
+    func setCoachMode(_ mode: String) {
+        self.coachMode = mode
+        var updated = self.settings
+        updated.coachMode = mode
+        updated.save()
+        self.settings = updated
+        if mode == "off" {
+            earPlayer.stop()
+        }
+        if let client = brainClient {
+            Task { _ = try? await client.setCoachMode(mode) }
+        }
+    }
+
+    func nudgeCoach() {
+        guard let client = brainClient else { return }
+        Task {
+            if let cue = try? await client.nudgeCoach() {
+                self.latestCue = cue
+                self.speakWhisper(cue.text)
+            }
+        }
+    }
+
+    func testWhisperOutput(deviceName: String) {
+        earPlayer.whisper(
+            "Freefall earbuds check. Ready when you are.",
+            outputDeviceName: deviceName,
+            isMicQuiet: { true }
+        )
+    }
+
+    private func speakWhisper(_ text: String) {
+        let dev = settings.whisperOutputDevice
+        earPlayer.whisper(text, outputDeviceName: dev, isMicQuiet: { [weak self] in
+            guard let self else { return true }
+            self.micLevelLock.lock()
+            let lvl = self.latestMicLevel
+            self.micLevelLock.unlock()
+            return lvl < 0.08
+        })
     }
 
     func toggleRecording() {
@@ -116,10 +170,16 @@ final class MeetingController: ObservableObject {
             let client = try BrainClient(baseURL: baseURL, token: token, silenceRMS: settings.silenceRMS)
             _ = try await client.checkHealth()
             _ = try? await client.startNewSession()
+            _ = try? await client.setCoachMode(coachMode)
             self.brainClient = client
+            self.latestFactCheck = nil
+            self.latestCue = nil
 
             let initialActions = (try? await client.fetchActions()) ?? []
             self.actions = initialActions
+            if let cal = try? await client.fetchUpcomingCalendar() {
+                self.upcomingMeetings = cal.events
+            }
 
             let sse = try SSEStreamClient(
                 baseURL: baseURL,
@@ -146,7 +206,14 @@ final class MeetingController: ObservableObject {
                     Task { await self?.sendChunk(chunk) }
                 },
                 onMicLevel: { [weak self] lvl in
-                    Task { @MainActor in self?.micLevel = lvl }
+                    guard let self else { return }
+                    self.micLevelLock.lock()
+                    self.latestMicLevel = lvl
+                    self.micLevelLock.unlock()
+                    if lvl > 0.22 {
+                        self.earPlayer.stop()
+                    }
+                    Task { @MainActor in self.micLevel = lvl }
                 }
             )
             let warning = try await engine.start()
@@ -204,6 +271,7 @@ final class MeetingController: ObservableObject {
             audioEngine = nil
             await engine.stop()
         }
+        earPlayer.stop()
         sseClient?.stop()
         sseClient = nil
         brainClient?.invalidate()
@@ -294,6 +362,43 @@ final class MeetingController: ObservableObject {
         idleClient = nil
         idleTunnel?.stop()
         idleTunnel = nil
+    }
+
+    func refreshUpcomingMeetings() async {
+        if let client = brainClient {
+            if let cal = try? await client.fetchUpcomingCalendar(refresh: true) {
+                self.upcomingMeetings = cal.events
+            }
+            return
+        }
+        guard let token = KeychainTokenStore.readToken(), token.count >= 32 else { return }
+        if let existing = idleClient, let cal = try? await existing.fetchUpcomingCalendar(refresh: true) {
+            self.upcomingMeetings = cal.events
+            return
+        }
+        do {
+            let baseURL: URL
+            switch settings.connectionMode {
+            case .sshTunnel:
+                let mgr = SSHTunnelManager(sshHost: settings.sshHost, remotePort: settings.remotePort)
+                let url = try await Task.detached(priority: .utility) {
+                    try mgr.start(timeoutSeconds: 6.0)
+                }.value
+                self.idleTunnel = mgr
+                baseURL = url
+            case .direct:
+                guard let url = URL(string: settings.directServerURL.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                    return
+                }
+                baseURL = url
+            }
+            let client = try BrainClient(baseURL: baseURL, token: token, silenceRMS: settings.silenceRMS)
+            let cal = try await client.fetchUpcomingCalendar()
+            self.idleClient = client
+            self.upcomingMeetings = cal.events
+        } catch {
+            closeIdleConnection()
+        }
     }
 
     func openLivePanel() {
@@ -415,6 +520,27 @@ final class MeetingController: ObservableObject {
             if let obj = try? JSONSerialization.jsonObject(with: msg.data) as? [String: Any],
                let state = obj["state"] as? String {
                 self.activityText = state == "idle" ? (isRecording ? "Listening" : "Idle") : state.capitalized
+            }
+        case "factcheck":
+            if let fc = try? JSONDecoder().decode(FactCheckItem.self, from: msg.data) {
+                self.latestFactCheck = fc
+            }
+        case "coach":
+            if let obj = try? JSONSerialization.jsonObject(with: msg.data) as? [String: Any],
+               let mode = obj["mode"] as? String {
+                self.coachMode = mode
+                if mode == "off" { earPlayer.stop() }
+            }
+        case "cue":
+            if let cue = try? JSONDecoder().decode(CoachCueEvent.self, from: msg.data) {
+                self.latestCue = cue
+                if coachMode != "off" || cue.kind == "coach" {
+                    speakWhisper(cue.text)
+                }
+            }
+        case "calendar":
+            if let cal = try? JSONDecoder().decode(CalendarUpcoming.self, from: msg.data) {
+                self.upcomingMeetings = cal.events
             }
         default:
             break

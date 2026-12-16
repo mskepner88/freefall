@@ -33,6 +33,8 @@ import httpx
 
 from ..safety.meeting_lock import MeetingLock
 from .audio import Chunk
+from .calendar_ctx import CalendarProvider, read_session_meta, write_session_meta
+from .coach import COACH_MODES, EarCoach, FactChecker
 from .config import MIN_TOKEN_LEN, MeetingConfig
 from .events import EventBus
 from .extract import ActionExtractor, classify_segment, is_probable_echo
@@ -99,6 +101,9 @@ class MeetingBrain:
         safety_checker: SafetyChecker | None = None,
         event_bus: EventBus | None = None,
         speaker_registry: SpeakerRegistry | None = None,
+        calendar_provider: CalendarProvider | None = None,
+        fact_checker: FactChecker | None = None,
+        coach: EarCoach | None = None,
         session_dir: str | Path | None = None,
         coding_cli_binary: str | None = None,
     ):
@@ -110,6 +115,22 @@ class MeetingBrain:
         if self.speaker_registry is None and config.speaker_id:
             self.speaker_registry = SpeakerRegistry(voices_path=config.voices_path or None)
         self.notes = MeetingNotes(config.resolved_notes_dir(), session_dir=session_dir)
+        self.calendar = calendar_provider or CalendarProvider(config.calendar_command)
+        self.factcheck_enabled = bool(config.factcheck or fact_checker is not None)
+        self.fact_checker = fact_checker or FactChecker(
+            llm_base_url=config.llm_base_url,
+            llm_model=config.llm_model,
+            llm_key=config.resolve_llm_key() or "",
+            reasoning_effort=config.reasoning_effort,
+            session_dir=self.notes.session_dir,
+        )
+        self.coach = coach or EarCoach(
+            llm_base_url=config.llm_base_url,
+            llm_model=config.llm_model,
+            llm_key=config.resolve_llm_key() or "",
+            mode=config.coach_mode,
+            reasoning_effort=config.reasoning_effort,
+        )
         self.safety_checker = safety_checker or SafetyChecker(
             llm_base_url=config.llm_base_url,
             reviewer_model=config.reviewer_model,
@@ -137,10 +158,12 @@ class MeetingBrain:
             self.extractor.remember_title(existing.title)
 
         self._audio_q: queue.Queue[tuple[Chunk, bool] | None] = queue.Queue()
+        self._coach_q: queue.Queue[Segment | None] = queue.Queue()
         self._state_lock = threading.RLock()
         self._extract_lock = threading.Lock()
         self._stop_event = threading.Event()
         self._pending_audio = 0
+        self._pending_coach = 0
         self._extracting = False
         self._unextracted_segments = 0
         self._pending_commands: list[tuple[Segment, str]] = []
@@ -148,6 +171,7 @@ class MeetingBrain:
 
         self._audio_thread = threading.Thread(target=self._audio_worker, name="meeting-audio", daemon=True)
         self._extract_thread = threading.Thread(target=self._extract_timer_loop, name="meeting-extract", daemon=True)
+        self._coach_thread = threading.Thread(target=self._coach_worker, name="meeting-coach", daemon=True)
         self._started = False
 
     def _on_action_created(self, item) -> None:
@@ -162,6 +186,7 @@ class MeetingBrain:
             self.speaker_registry.preload()
         self._audio_thread.start()
         self._extract_thread.start()
+        self._coach_thread.start()
 
     def start_new_session(self) -> dict[str, Any]:
         """Finish any previous session with segments and roll over to a fresh timestamped folder."""
@@ -204,20 +229,31 @@ class MeetingBrain:
             self._pending_commands.clear()
             if self.speaker_registry is not None:
                 self.speaker_registry.reset_session()
+            self.fact_checker.reset_session(session_dir=self.notes.session_dir)
+            self.coach.reset_session()
             sid = self.notes.session_dir.name
             new_dir = self.notes.session_dir
+
+        matched_ev = self.calendar.auto_match_active()
+        if matched_ev is not None:
+            write_session_meta(new_dir, matched_ev)
 
         if old_empty_dir is not None and old_empty_dir != new_dir:
             try:
                 for child in old_empty_dir.iterdir():
-                    if child.is_file() and child.name in ("notes.md", "actions.jsonl"):
+                    if child.is_file() and child.name in ("notes.md", "actions.jsonl", "session_meta.json"):
                         child.unlink(missing_ok=True)
                 old_empty_dir.rmdir()
             except OSError:
                 pass
 
-        self.event_bus.publish("session", {"session": sid})
-        return {"session": sid, "notes_dir": str(new_dir)}
+        self.event_bus.publish("session", {"session": sid, "title": matched_ev.title if matched_ev else ""})
+        return {
+            "session": sid,
+            "notes_dir": str(new_dir),
+            "title": matched_ev.title if matched_ev else "",
+            "calendar": matched_ev.to_dict() if matched_ev else None,
+        }
 
     def finish_session(self) -> dict[str, Any]:
         """Flush pending audio/extraction, mark `Meeting ended`, and generate `summary.md`."""
@@ -279,9 +315,12 @@ class MeetingBrain:
             preview, line_count = self._session_preview(notes_file, summary_file)
             if entry.name != current_name and line_count == 0 and not summary_file.is_file() and action_count == 0:
                 continue
+            meta = read_session_meta(entry)
             rows.append(
                 {
                     "id": entry.name,
+                    "title": str(meta.get("title") or ""),
+                    "attendees": meta.get("attendees") if isinstance(meta.get("attendees"), list) else [],
                     "current": entry.name == current_name,
                     "has_notes": notes_file.is_file(),
                     "has_summary": summary_file.is_file(),
@@ -307,12 +346,56 @@ class MeetingBrain:
         summary_file = target / "summary.md"
         notes_text = notes_file.read_text(encoding="utf-8") if notes_file.is_file() else ""
         summary_text = summary_file.read_text(encoding="utf-8") if summary_file.is_file() else ""
+        meta = read_session_meta(target)
+        factchecks: list[dict[str, Any]] = []
+        fc_file = target / "factchecks.jsonl"
+        if fc_file.is_file():
+            for ln in fc_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                try:
+                    obj = json.loads(ln)
+                    if isinstance(obj, dict):
+                        factchecks.append(obj)
+                except json.JSONDecodeError:
+                    continue
         return {
             "id": clean,
+            "title": str(meta.get("title") or ""),
+            "attendees": meta.get("attendees") if isinstance(meta.get("attendees"), list) else [],
             "notes": notes_text,
             "summary": summary_text,
+            "factchecks": factchecks,
             "current": clean == self.notes.session_dir.name,
         }
+
+    def set_active_calendar_event(self, event_id: str) -> dict[str, Any]:
+        ev = self.calendar.set_active_by_id(event_id)
+        if ev is not None:
+            write_session_meta(self.notes.session_dir, ev)
+        payload = self.calendar.upcoming(force=False)
+        self.event_bus.publish("calendar", payload)
+        return payload
+
+    def set_coach_mode(self, mode: str) -> dict[str, Any]:
+        new_mode = self.coach.set_mode(mode)
+        payload = {"mode": new_mode, "modes": list(COACH_MODES)}
+        self.event_bus.publish("coach", payload)
+        return payload
+
+    def nudge_coach(self, mode_override: str | None = None) -> dict[str, Any]:
+        recent = self.notes.recent_segments(self.config.context_minutes)
+        effective_mode = (mode_override or self.coach.mode).strip().lower()
+        if effective_mode == "off":
+            effective_mode = "ask"
+        cue = self.coach.suggest(
+            recent,
+            calendar_context=self.calendar.context_prompt(),
+            mode_override=effective_mode,
+            force=True,
+        )
+        if cue is not None:
+            self.event_bus.publish("cue", cue.to_dict())
+            return {"cue": cue.to_dict()}
+        return {"cue": None}
 
     def rename_speaker(self, old_label: str, new_name: str) -> dict[str, Any]:
         if self.speaker_registry is None:
@@ -361,8 +444,10 @@ class MeetingBrain:
         self._stop_event.set()
         if self._started:
             self._audio_q.put(None)
+            self._coach_q.put(None)
             self._audio_thread.join(timeout=5.0)
             self._extract_thread.join(timeout=5.0)
+            self._coach_thread.join(timeout=5.0)
         self.queue.shutdown(wait=True)
         self.notes.close()
         if self.notes.segment_count() > 0 and not (self.notes.session_dir / "summary.md").is_file():
@@ -478,7 +563,47 @@ class MeetingBrain:
 
         with self._state_lock:
             self._unextracted_segments += 1
+        if self._started and (self.factcheck_enabled or self.coach.mode != "off"):
+            with self._state_lock:
+                self._pending_coach += 1
+            self._coach_q.put(segment)
         return []
+
+    def _coach_worker(self) -> None:
+        while True:
+            seg = self._coach_q.get()
+            if seg is None:
+                self._coach_q.task_done()
+                return
+            try:
+                recent = self.notes.recent_segments(self.config.context_minutes)
+                cal_ctx = self.calendar.context_prompt()
+                emitted_whisper = False
+                if self.factcheck_enabled:
+                    fc = self.fact_checker.check(recent, seg, calendar_context=cal_ctx)
+                    if fc is not None:
+                        self.event_bus.publish("factcheck", fc.to_dict())
+                        if self.coach.mode != "off" and fc.verdict in ("correction", "contradiction") and fc.whisper:
+                            cue = self.coach.record_cue(fc.whisper, mode="fact", kind="fact")
+                            if cue is not None:
+                                self.event_bus.publish("cue", cue.to_dict())
+                                emitted_whisper = True
+                if (
+                    not emitted_whisper
+                    and self.coach.mode in ("ask", "serious", "funny", "story")
+                    and seg.source == "room"
+                ):
+                    cue = self.coach.suggest(recent, calendar_context=cal_ctx, force=False)
+                    if cue is not None:
+                        self.event_bus.publish("cue", cue.to_dict())
+            except Exception as exc:
+                log.debug("coach/factcheck worker error: %s", exc)
+            finally:
+                with self._idle_cond:
+                    self._pending_coach = max(0, self._pending_coach - 1)
+                    if self._pending_coach == 0:
+                        self._idle_cond.notify_all()
+                self._coach_q.task_done()
 
     def run_extraction_once(self) -> list[Any]:
         """Run one extraction cycle over recent context and any pending owner commands."""
@@ -524,7 +649,7 @@ class MeetingBrain:
         """Drain pending audio, run extraction on new segments, and wait for queue workers."""
         deadline = time.monotonic() + timeout
         with self._idle_cond:
-            while self._pending_audio > 0:
+            while self._pending_audio > 0 or self._pending_coach > 0:
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     return False
@@ -537,18 +662,24 @@ class MeetingBrain:
         with self._state_lock:
             return (
                 self._pending_audio == 0
+                and self._pending_coach == 0
                 and not self._extracting
                 and self._unextracted_segments == 0
                 and self.queue.is_idle()
             )
 
     def health_payload(self) -> dict[str, Any]:
+        active_ev = self.calendar.active_event()
         with self._state_lock:
             return {
                 "ok": True,
                 "idle": self.is_idle(),
                 "session": self.notes.session_dir.name,
+                "session_title": active_ev.title if active_ev else "",
                 "speaker_id": self.speaker_registry is not None,
+                "factcheck": self.factcheck_enabled,
+                "coach_mode": self.coach.mode,
+                "calendar_enabled": self.calendar.enabled,
                 "pending_audio": self._pending_audio,
                 "active_workers": self.queue.active_workers(),
                 "extracting": self._extracting,
@@ -712,7 +843,39 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
         if path == "/speakers":
             reg = self.server.brain.speaker_registry
             data = reg.list_speakers() if reg is not None else {"enrolled": [], "session": []}
-            self._send_json(HTTPStatus.OK, {"enabled": reg is not None, **data})
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "enabled": reg is not None,
+                    "suggested_names": self.server.brain.calendar.attendee_names(),
+                    **data,
+                },
+            )
+            return
+
+        if path == "/calendar/upcoming":
+            refresh = (qs.get("refresh") or ["0"])[0].strip().lower() in ("1", "true", "yes")
+            self._send_json(HTTPStatus.OK, self.server.brain.calendar.upcoming(force=refresh))
+            return
+
+        if path == "/factchecks":
+            items = [fc.to_dict() for fc in self.server.brain.fact_checker.list_items()]
+            self._send_json(
+                HTTPStatus.OK,
+                {"enabled": self.server.brain.factcheck_enabled, "factchecks": items},
+            )
+            return
+
+        if path == "/coach":
+            cues = [c.to_dict() for c in self.server.brain.coach.list_cues()]
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "mode": self.server.brain.coach.mode,
+                    "modes": list(COACH_MODES),
+                    "cues": cues,
+                },
+            )
             return
 
         if path == "/events":
@@ -843,6 +1006,59 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
             except ValueError as exc:
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
                 return
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/calendar/active":
+            raw_len = int(self.headers.get("Content-Length") or 0)
+            if raw_len <= 0 or raw_len > 4096:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid body size"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"})
+                return
+            event_id = payload.get("event_id") if isinstance(payload, dict) else None
+            if not isinstance(event_id, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "field 'event_id' must be a string"})
+                return
+            self._send_json(HTTPStatus.OK, self.server.brain.set_active_calendar_event(event_id))
+            return
+
+        if path == "/coach/mode":
+            raw_len = int(self.headers.get("Content-Length") or 0)
+            if raw_len <= 0 or raw_len > 2048:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid body size"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"})
+                return
+            mode_val = payload.get("mode") if isinstance(payload, dict) else None
+            if not isinstance(mode_val, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "field 'mode' must be a string"})
+                return
+            try:
+                res = self.server.brain.set_coach_mode(mode_val)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/coach/nudge":
+            mode_override: str | None = None
+            raw_len = int(self.headers.get("Content-Length") or 0)
+            if 0 < raw_len <= 2048:
+                try:
+                    payload = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+                    if isinstance(payload, dict) and isinstance(payload.get("mode"), str):
+                        mode_override = payload["mode"]
+                except (UnicodeDecodeError, json.JSONDecodeError):
+                    pass
+            res = self.server.brain.nudge_coach(mode_override=mode_override)
             self._send_json(HTTPStatus.OK, res)
             return
 

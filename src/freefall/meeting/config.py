@@ -74,6 +74,9 @@ class MeetingConfig:
     wake_word: str = "freefall"
     speaker_id: bool = False
     voices_path: str = ""
+    factcheck: bool = False
+    coach_mode: str = "off"
+    calendar_command: list[str] = field(default_factory=list)
 
     # Brain: server bind
     host: str = ""
