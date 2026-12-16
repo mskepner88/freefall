@@ -235,9 +235,11 @@ class MeetingBrain:
             for raw in notes_file.read_text(encoding="utf-8", errors="ignore").splitlines():
                 s = raw.strip()
                 if s.startswith("[") and "] " in s:
+                    after = s.split("] ", 1)[1].strip()
+                    if after.lower().startswith("meeting ended"):
+                        continue
                     line_count += 1
                     if not first_transcript:
-                        after = s.split("] ", 1)[1]
                         first_transcript = after.split(": ", 1)[1] if ": " in after else after
         preview = ""
         if summary_file.is_file():
@@ -275,6 +277,8 @@ class MeetingBrain:
                     if '"op": "create"' in ln or '"op":"create"' in ln:
                         action_count += 1
             preview, line_count = self._session_preview(notes_file, summary_file)
+            if entry.name != current_name and line_count == 0 and not summary_file.is_file() and action_count == 0:
+                continue
             rows.append(
                 {
                     "id": entry.name,
