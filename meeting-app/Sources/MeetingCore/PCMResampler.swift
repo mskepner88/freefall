@@ -185,6 +185,8 @@ public final class SpeechEndpointBuffer: @unchecked Sendable {
     private let source: String
     private let speechThreshold: Double
     private let pauseBytes: Int
+    private let softSplitBytes: Int
+    private let softPauseBytes: Int
     private let maxBytes: Int
     private let preRollBytes: Int
     private let partialStepBytes: Int
@@ -194,6 +196,7 @@ public final class SpeechEndpointBuffer: @unchecked Sendable {
     private var preRoll = Data()
     private var utterance = Data()
     private var speaking = false
+    private var noiseFloor: Double
     private var trailingSilentBytes = 0
     private var bytesSinceLastPartial = 0
     private var utteranceStartOffset: Double = 0
@@ -201,21 +204,24 @@ public final class SpeechEndpointBuffer: @unchecked Sendable {
 
     public init(
         source: String,
-        speechThreshold: Double = 65.0,
-        pauseSeconds: Double = 0.50,
-        maxUtteranceSeconds: Double = 5.0,
-        partialIntervalSeconds: Double = 1.0,
-        preRollSeconds: Double = 0.25,
+        speechThreshold: Double = 100.0,
+        pauseSeconds: Double = 0.65,
+        maxUtteranceSeconds: Double = 12.0,
+        partialIntervalSeconds: Double = 1.2,
+        preRollSeconds: Double = 0.30,
         sessionStart: Date = Date()
     ) {
         let bytesPerSec = Double(PCMResampler.targetRate * 2)
         self.source = source
         self.speechThreshold = max(15.0, speechThreshold)
+        self.noiseFloor = max(10.0, speechThreshold * 0.4)
         self.pauseBytes = max(3200, Int(pauseSeconds * bytesPerSec))
         self.maxBytes = max(32_000, Int(maxUtteranceSeconds * bytesPerSec))
+        self.softSplitBytes = Int(min(maxUtteranceSeconds * 0.55, 6.5) * bytesPerSec)
+        self.softPauseBytes = max(1600, Int(min(pauseSeconds * 0.45, 0.24) * bytesPerSec))
         self.preRollBytes = max(0, Int(preRollSeconds * bytesPerSec))
         self.partialStepBytes = max(6400, Int(partialIntervalSeconds * bytesPerSec))
-        self.minSpeechBytes = Int(0.20 * bytesPerSec)
+        self.minSpeechBytes = Int(0.25 * bytesPerSec)
         self.sessionStart = sessionStart
     }
 
@@ -225,7 +231,8 @@ public final class SpeechEndpointBuffer: @unchecked Sendable {
         defer { lock.unlock() }
 
         let rms = PCMResampler.rms(pcm16: pcm16)
-        let isSpeech = rms >= speechThreshold || (source == "me" && ptt)
+        let adaptiveThreshold = max(speechThreshold, min(noiseFloor * 2.4, speechThreshold * 4.5))
+        let isSpeech = rms >= adaptiveThreshold || (source == "me" && ptt)
         var emitted: [AudioChunk] = []
 
         if !speaking {
@@ -240,6 +247,8 @@ public final class SpeechEndpointBuffer: @unchecked Sendable {
                 utterance.append(pcm16)
                 preRoll.removeAll(keepingCapacity: true)
             } else {
+                // Track ambient noise floor smoothly so HVAC/fan hum never holds VAD open.
+                noiseFloor = 0.92 * noiseFloor + 0.08 * rms
                 preRoll.append(pcm16)
                 if preRoll.count > preRollBytes {
                     preRoll.removeFirst(preRoll.count - preRollBytes)
@@ -259,8 +268,10 @@ public final class SpeechEndpointBuffer: @unchecked Sendable {
             }
         }
 
-        // Finalize on pause or max utterance cap.
-        if trailingSilentBytes >= pauseBytes || utterance.count >= maxBytes {
+        // Finalize on natural pause, brief breath dip after softSplitBytes, or max cap.
+        let hitPause = trailingSilentBytes >= pauseBytes
+        let hitSoftSplit = utterance.count >= softSplitBytes && trailingSilentBytes >= softPauseBytes
+        if hitPause || hitSoftSplit || utterance.count >= maxBytes {
             if utterance.count >= minSpeechBytes {
                 emitted.append(AudioChunk(
                     source: source,

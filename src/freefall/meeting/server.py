@@ -40,6 +40,7 @@ from .events import EventBus
 from .extract import ActionExtractor, classify_segment, is_probable_echo
 from .notes import MeetingNotes, format_timestamp
 from .panel_html import PANEL_HTML as _PANEL_HTML
+from .polish import TranscriptPolisher, load_vocabulary
 from .queue import ActionQueue
 from .safety import SafetyChecker
 from .speakers import SpeakerRegistry
@@ -117,6 +118,17 @@ class MeetingBrain:
         self.notes = MeetingNotes(config.resolved_notes_dir(), session_dir=session_dir)
         self.calendar = calendar_provider or CalendarProvider(config.calendar_command)
         self.factcheck_enabled = bool(config.factcheck or fact_checker is not None)
+        self.polish_enabled = bool(config.polish)
+        self.vocabulary_path = config.vocabulary_path or None
+        self.polisher = TranscriptPolisher(
+            llm_base_url=config.llm_base_url,
+            llm_model=config.llm_model,
+            llm_key=config.resolve_llm_key() or "",
+            reasoning_effort=config.reasoning_effort,
+        )
+        self._line_embeddings: dict[str, list[float]] = {}
+        self._last_room_mono: float = 0.0
+        self._last_line_text: str = ""
         self.fact_checker = fact_checker or FactChecker(
             llm_base_url=config.llm_base_url,
             llm_model=config.llm_model,
@@ -229,6 +241,9 @@ class MeetingBrain:
             self._pending_commands.clear()
             if self.speaker_registry is not None:
                 self.speaker_registry.reset_session()
+            self._line_embeddings.clear()
+            self._last_room_mono = 0.0
+            self._last_line_text = ""
             self.fact_checker.reset_session(session_dir=self.notes.session_dir)
             self.coach.reset_session()
             sid = self.notes.session_dir.name
@@ -416,6 +431,52 @@ class MeetingBrain:
         self.event_bus.publish("speakers", {"forgotten": clean, **speakers_state})
         return {"removed": removed, "name": clean, **speakers_state}
 
+    def tag_line_speaker(self, line: str, speaker: str, *, remember_voice: bool = True) -> dict[str, Any]:
+        """Relabel one transcript line live and optionally enroll its stored audio voiceprint."""
+        clean_speaker = " ".join((speaker or "").splitlines()).strip()[:64]
+        if not clean_speaker:
+            raise ValueError("speaker name cannot be empty")
+        if clean_speaker.lower() == "room":
+            raise ValueError("speaker name cannot be reserved label 'Room'")
+
+        updated_line = self.notes.relabel_line(line, clean_speaker)
+        if updated_line is None:
+            raise ValueError("transcript line not found in current session")
+
+        persisted = False
+        with self._state_lock:
+            emb = self._line_embeddings.pop(line.strip(), None)
+            if emb is not None:
+                self._line_embeddings[updated_line] = emb
+        if remember_voice and emb is not None:
+            if self.speaker_registry is None:
+                self.speaker_registry = SpeakerRegistry(voices_path=self.config.voices_path or None)
+            self.speaker_registry.enroll_embedding(clean_speaker, emb)
+            persisted = True
+
+        speakers_state = (
+            self.speaker_registry.list_speakers()
+            if self.speaker_registry is not None
+            else {"enrolled": [], "session": []}
+        )
+        res = {"line": updated_line, "speaker": clean_speaker, "persisted": persisted, **speakers_state}
+        self.event_bus.publish("speakers", {"renamed": {"from": "", "to": clean_speaker}, **speakers_state})
+        return res
+
+    def _build_stt_prompt(self) -> str:
+        parts: list[str] = []
+        ev = self.calendar.active_event()
+        if ev is not None:
+            parts.append(ev.title)
+            if ev.attendees:
+                parts.append(", ".join(a.name for a in ev.attendees[:10]))
+        vocab = load_vocabulary(self.vocabulary_path)
+        if vocab:
+            parts.append(", ".join(vocab[:35]))
+        if self._last_line_text:
+            parts.append(self._last_line_text[-140:])
+        return ". ".join(p for p in parts if p).strip()[:450]
+
     def generate_summary(self, *, timeout: float | httpx.Timeout = 30.0) -> str:
         """Generate and persist `summary.md` in the session directory."""
         self.event_bus.publish("activity", {"state": "summarizing", "detail": "generating meeting recap"})
@@ -470,8 +531,9 @@ class MeetingBrain:
                 return
             chunk, is_partial = item
             try:
+                stt_prompt = self._build_stt_prompt()
                 if is_partial:
-                    seg = self.transcriber.transcribe(chunk)
+                    seg = self.transcriber.transcribe(chunk, prompt=stt_prompt)
                     if seg is not None:
                         label = "Me (speaking)" if seg.source == "me" else "Room (speaking)"
                         self.event_bus.publish(
@@ -485,16 +547,38 @@ class MeetingBrain:
                         )
                 else:
                     self.event_bus.publish("activity", {"state": "transcribing", "detail": f"{chunk.source} chunk"})
-                    seg = self.transcriber.transcribe(chunk)
+                    seg = self.transcriber.transcribe(chunk, prompt=stt_prompt)
                     if seg is not None:
-                        if seg.source == "room" and self.speaker_registry is not None:
+                        if self.polish_enabled:
+                            polished = self.polisher.polish(
+                                seg.text,
+                                calendar_context=self.calendar.context_prompt(),
+                                vocabulary=load_vocabulary(self.vocabulary_path),
+                                previous_line=self._last_line_text,
+                            )
+                            if polished:
+                                seg = replace(seg, text=polished)
+                        emb_vec: list[float] | None = None
+                        if self.speaker_registry is not None:
                             try:
-                                sp = self.speaker_registry.identify(chunk.pcm16_mono_16k)
-                                if sp:
-                                    seg = replace(seg, speaker=sp)
+                                if seg.source == "room":
+                                    self._last_room_mono = time.monotonic()
+                                    emb_vec = self.speaker_registry.embed_audio(chunk.pcm16_mono_16k)
+                                    sp = self.speaker_registry.identify(chunk.pcm16_mono_16k)
+                                    if sp:
+                                        seg = replace(seg, speaker=sp)
+                                else:
+                                    emb_vec = self.speaker_registry.embed_audio(chunk.pcm16_mono_16k)
+                                    # When only a single mic channel is active (no Room audio in last 30s),
+                                    # match enrolled colleagues' voiceprints automatically.
+                                    if emb_vec and (time.monotonic() - self._last_room_mono) > 30.0:
+                                        matched = self.speaker_registry.match_enrolled(emb_vec, threshold=0.62)
+                                        if matched and matched.lower() != "me":
+                                            seg = replace(seg, speaker=matched)
                             except Exception as exc:
                                 log.warning("speaker identification failed: %s", exc)
-                        self.process_segment(seg)
+                        self._last_line_text = seg.text
+                        self.process_segment(seg, embedding=emb_vec)
             except Exception as exc:
                 log.warning("meeting audio transcription failed: %s", exc)
             finally:
@@ -506,12 +590,18 @@ class MeetingBrain:
                         self._idle_cond.notify_all()
                 self._audio_q.task_done()
 
-    def process_segment(self, segment: Segment) -> list[Any]:
+    def process_segment(self, segment: Segment, *, embedding: list[float] | None = None) -> list[Any]:
         """Record a transcribed segment, enforce owner-only commands, and return any newly queued actions."""
         recent_before = self.notes.recent_segments(1.0)
         line = self.notes.append_segment(segment)
         if not line:
             return []
+        if embedding is not None:
+            with self._state_lock:
+                self._line_embeddings[line] = embedding
+                if len(self._line_embeddings) > 300:
+                    oldest = next(iter(self._line_embeddings))
+                    self._line_embeddings.pop(oldest, None)
         self.event_bus.publish(
             "segment",
             {
@@ -1059,6 +1149,33 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
                 except (UnicodeDecodeError, json.JSONDecodeError):
                     pass
             res = self.server.brain.nudge_coach(mode_override=mode_override)
+            self._send_json(HTTPStatus.OK, res)
+            return
+
+        if path == "/notes/tag-line":
+            raw_len = int(self.headers.get("Content-Length") or 0)
+            if raw_len <= 0 or raw_len > 16384:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid body size"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"})
+                return
+            if not isinstance(payload, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "body must be JSON object"})
+                return
+            line_val = payload.get("line")
+            speaker_val = payload.get("speaker")
+            remember = bool(payload.get("remember_voice", True))
+            if not isinstance(line_val, str) or not isinstance(speaker_val, str):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "fields 'line' and 'speaker' must be strings"})
+                return
+            try:
+                res = self.server.brain.tag_line_speaker(line_val, speaker_val, remember_voice=remember)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                return
             self._send_json(HTTPStatus.OK, res)
             return
 

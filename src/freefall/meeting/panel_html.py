@@ -813,11 +813,17 @@ PANEL_HTML = r"""<!doctype html>
       </div>
 
       <div id="speakers-bar" class="speaker-bar"></div>
+      <div id="people-bar" class="speaker-bar" style="display:flex;">
+        <span class="card-meta">Tag people:</span>
+        <span id="people-chips" style="display:inline-flex; flex-wrap:wrap; gap:6px;"></span>
+        <input id="add-person-input" type="text" placeholder="+ Add name..." onkeydown="if(event.key==='Enter')addMeetingPerson()" style="width:125px; padding:3px 8px; font-size:12px;">
+      </div>
       <div id="rename-row" class="rename-row">
         <span id="rename-prompt" class="card-meta" style="font-weight:600; color:var(--text);"></span>
-        <input id="rename-input" type="text" placeholder="Name (e.g. Linda or Chuck)" onkeydown="if(event.key==='Enter')submitRename()">
+        <input id="rename-input" type="text" placeholder="Who spoke? (e.g. Ian or Linda)" onkeydown="if(event.key==='Enter')submitRename()">
         <select id="rename-merge-select" onchange="onMergePick()" style="display:none"></select>
-        <button class="approve sm" onclick="submitRename()">Save Voice</button>
+        <button id="btn-save-line" class="approve sm" onclick="submitRename('line')">Tag &amp; Learn Voice</button>
+        <button id="btn-save-all" class="primary sm" style="display:none" onclick="submitRename('all')">Rename All</button>
         <button class="sm" onclick="cancelRename()">Cancel</button>
         <div id="rename-suggestions" class="suggest-row"></div>
       </div>
@@ -962,6 +968,7 @@ let latestSummary = "";
 let sessionSpeakers = [];
 let enrolledSpeakers = [];
 let suggestedAttendees = [];
+let customPeople = [];
 let calendarState = { enabled: false, events: [], active: null };
 let factChecks = [];
 let coachMode = "off";
@@ -969,6 +976,7 @@ let latestCue = null;
 let sessionsCache = [];
 let currentSessionId = "";
 let renameTarget = null;
+let renameLine = null;
 let selectedHistory = null;
 let historyMode = "summary";
 let activeTab = "live";
@@ -1146,9 +1154,8 @@ function renderTranscriptHTML(lines, { clickableSpeakers = false, filterText = "
       }
       const isMe = speaker === "Me";
       const cls = speakerColorClass(speaker);
-      const canClick = clickableSpeakers && !isMe;
-      const chip = canClick
-        ? `<button type="button" class="speaker-chip ${cls} clickable" title="Click to name or merge this voice" onclick="startRename('${esc(speaker)}')">${esc(speaker)}</button>`
+      const chip = clickableSpeakers
+        ? `<button type="button" class="speaker-chip ${cls} clickable" title="Click to tag who spoke here" onclick="startTagLine('${esc(speaker)}', '${esc(line)}')">${esc(speaker)}</button>`
         : `<span class="speaker-chip ${cls}">${esc(speaker)}</span>`;
       rows.push(`<div class="utt ${isMe ? "is-me" : ""}">
         <div class="utt-head">${chip}<span class="utt-time">${esc(ts)}</span></div>
@@ -1438,6 +1445,7 @@ function renderSpeakers() {
     }).join("");
   }
 
+  renderPeopleBar();
   renderVoicesTab();
 }
 
@@ -1499,9 +1507,90 @@ function renderVoicesTab() {
   }
 }
 
+function allPeopleOptions() {
+  const set = new Set(["Me"]);
+  for (const n of customPeople) set.add(n);
+  for (const n of suggestedAttendees) set.add(n);
+  for (const e of enrolledSpeakers) set.add(e.name);
+  return Array.from(set);
+}
+
+function addMeetingPerson() {
+  const inp = document.getElementById("add-person-input");
+  const name = (inp.value || "").trim();
+  if (!name) return;
+  if (!customPeople.includes(name)) customPeople.push(name);
+  inp.value = "";
+  renderPeopleBar();
+  if (renameTarget || renameLine) renderRenameSuggestions();
+}
+
+function renderPeopleBar() {
+  const el = document.getElementById("people-chips");
+  if (!el) return;
+  const people = allPeopleOptions().filter(n => n !== "Me");
+  el.innerHTML = people.slice(0, 10).map(name => {
+    const cls = speakerColorClass(name);
+    return `<button type="button" class="speaker-chip ${cls} clickable" title="Click to tag the latest line as ${esc(name)}" onclick="tagLatestAs('${esc(name)}')">${esc(name)}</button>`;
+  }).join("");
+}
+
+function tagLatestAs(name) {
+  if (renameLine) {
+    quickPickSpeakerName(name);
+    return;
+  }
+  for (let i = notesLines.length - 1; i >= 0; i--) {
+    const ln = String(notesLines[i] || "").trim();
+    if (/^\[[^\]]+\]\s+[^:]+:\s*/.test(ln) && !ln.includes("ACTION #") && !ln.toLowerCase().includes("meeting ended")) {
+      renameLine = ln;
+      renameTarget = null;
+      quickPickSpeakerName(name);
+      return;
+    }
+  }
+  showToast(`Added "${name}". Click any line's speaker badge to tag them.`);
+}
+
+function renderRenameSuggestions() {
+  const sugRow = document.getElementById("rename-suggestions");
+  if (!sugRow) return;
+  const opts = allPeopleOptions().filter(n => n !== renameTarget);
+  if (opts.length) {
+    sugRow.style.display = "flex";
+    sugRow.innerHTML = '<span class="card-meta">Quick tag:</span>' + opts.slice(0, 10).map(name =>
+      `<button type="button" class="sm" onclick="quickPickSpeakerName('${esc(name)}')">${esc(name)}</button>`
+    ).join("");
+  } else {
+    sugRow.style.display = "none";
+  }
+}
+
+function startTagLine(speaker, fullLine) {
+  renameTarget = speaker;
+  renameLine = fullLine;
+  document.getElementById("rename-prompt").textContent = `Tag speaker (currently "${speaker}"):`;
+  const inp = document.getElementById("rename-input");
+  inp.value = (speaker === "Me" || speaker.startsWith("Speaker ")) ? "" : speaker;
+  const sel = document.getElementById("rename-merge-select");
+  const mergeTargets = enrolledSpeakers.filter(e => e.name !== speaker);
+  if (mergeTargets.length) {
+    sel.style.display = "inline-block";
+    sel.innerHTML = '<option value="">Or saved voice...</option>' + mergeTargets.map(m => `<option value="${esc(m.name)}">${esc(m.name)}</option>`).join("");
+  } else {
+    sel.style.display = "none";
+  }
+  document.getElementById("btn-save-line").style.display = "inline-flex";
+  document.getElementById("btn-save-all").style.display = speaker === "Me" ? "none" : "inline-flex";
+  renderRenameSuggestions();
+  document.getElementById("rename-row").style.display = "flex";
+  inp.focus();
+}
+
 function startRename(label) {
   renameTarget = label;
-  document.getElementById("rename-prompt").textContent = `Identify "${label}"`;
+  renameLine = null;
+  document.getElementById("rename-prompt").textContent = `Rename all "${label}":`;
   const inp = document.getElementById("rename-input");
   inp.value = label.startsWith("Speaker ") ? "" : label;
   const sel = document.getElementById("rename-merge-select");
@@ -1512,24 +1601,16 @@ function startRename(label) {
   } else {
     sel.style.display = "none";
   }
-  const sugRow = document.getElementById("rename-suggestions");
-  if (sugRow) {
-    if (suggestedAttendees.length) {
-      sugRow.style.display = "flex";
-      sugRow.innerHTML = '<span class="card-meta">From Outlook invite:</span>' + suggestedAttendees.slice(0, 8).map(name =>
-        `<button type="button" class="sm" onclick="quickPickSpeakerName('${esc(name)}')">${esc(name)}</button>`
-      ).join("");
-    } else {
-      sugRow.style.display = "none";
-    }
-  }
+  document.getElementById("btn-save-line").style.display = "none";
+  document.getElementById("btn-save-all").style.display = "inline-flex";
+  renderRenameSuggestions();
   document.getElementById("rename-row").style.display = "flex";
   inp.focus();
 }
 
 function quickPickSpeakerName(name) {
   document.getElementById("rename-input").value = name;
-  submitRename();
+  submitRename(renameLine ? "line" : "all");
 }
 
 function onMergePick() {
@@ -1541,13 +1622,38 @@ function onMergePick() {
 
 function cancelRename() {
   renameTarget = null;
+  renameLine = null;
   document.getElementById("rename-row").style.display = "none";
 }
 
-async function submitRename() {
-  if (!renameTarget) return;
+async function submitRename(scope) {
   const newName = (document.getElementById("rename-input").value || "").trim();
   if (!newName) return;
+  if (!customPeople.includes(newName) && newName !== "Me") customPeople.push(newName);
+  const mode = scope || (renameLine ? "line" : "all");
+  if (mode === "line" && renameLine) {
+    const res = await fetch("/notes/tag-line", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Freefall-Panel": "1" },
+      credentials: "same-origin",
+      body: JSON.stringify({ line: renameLine, speaker: newName, remember_voice: true })
+    });
+    if (res.ok) {
+      const data = await res.json();
+      sessionSpeakers = data.session || sessionSpeakers;
+      enrolledSpeakers = data.enrolled || enrolledSpeakers;
+      renderSpeakers();
+      renderPeopleBar();
+      showToast(data.persisted ? `Tagged "${newName}" & learned their voiceprint.` : `Tagged line as "${newName}".`);
+      cancelRename();
+      await refreshNotes();
+    } else {
+      const err = await res.json().catch(() => ({}));
+      showToast(err.error || "Could not tag line.");
+    }
+    return;
+  }
+  if (!renameTarget) return;
   const ok = await renameOrMergeSpeaker(renameTarget, newName);
   if (ok) cancelRename();
 }

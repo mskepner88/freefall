@@ -56,22 +56,23 @@ final class AudioCaptureEngine: NSObject, SCStreamOutput, @unchecked Sendable {
         self.isPTTActive = isPTTActive
         self.onChunk = onChunk
         self.onMicLevel = onMicLevel
-        let threshold = max(silenceRMS, 65.0)
-        let maxUtterance = max(2.5, min(chunkSeconds, 8.0))
+        let micThreshold = max(silenceRMS, 120.0)
+        let roomThreshold = max(silenceRMS, 75.0)
+        let maxUtterance = max(10.0, min(max(chunkSeconds, 12.0), 16.0))
         self.meAcc = SpeechEndpointBuffer(
             source: "me",
-            speechThreshold: threshold,
-            pauseSeconds: 0.50,
+            speechThreshold: micThreshold,
+            pauseSeconds: 0.65,
             maxUtteranceSeconds: maxUtterance,
-            partialIntervalSeconds: 1.0,
+            partialIntervalSeconds: 1.2,
             sessionStart: sessionStart
         )
         self.roomAcc = SpeechEndpointBuffer(
             source: "room",
-            speechThreshold: threshold,
-            pauseSeconds: 0.55,
+            speechThreshold: roomThreshold,
+            pauseSeconds: 0.70,
             maxUtteranceSeconds: maxUtterance,
-            partialIntervalSeconds: 1.2,
+            partialIntervalSeconds: 1.3,
             sessionStart: sessionStart
         )
         super.init()

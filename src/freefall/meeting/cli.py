@@ -45,6 +45,11 @@ def add_meeting_parser(subparsers) -> None:
     )
     sv.add_argument("--factcheck", action="store_true", default=None, help="enable real-time local fact checking")
     sv.add_argument(
+        "--polish", action="store_true", default=None, help="enable Wispr-Flow-style live transcript cleanup"
+    )
+    sv.add_argument("--vocabulary-path", help="path to glossary file of domain terms/names for STT & polish")
+    sv.add_argument("--llm-key-env", help="env var name holding optional LLM API key (e.g. CEREBRAS_API_KEY)")
+    sv.add_argument(
         "--coach-mode",
         choices=["off", "fact", "ask", "serious", "funny", "story"],
         help="initial Cue-style earpiece coach mode (default off)",
@@ -135,6 +140,7 @@ def cmd_meeting_serve(args) -> int:
             "stt",
             "llm_base_url",
             "llm_model",
+            "llm_key_env",
             "reasoning_effort",
             "reviewer_model",
             "notes_dir",
@@ -144,6 +150,8 @@ def cmd_meeting_serve(args) -> int:
             "speaker_id",
             "voices_path",
             "factcheck",
+            "polish",
+            "vocabulary_path",
             "coach_mode",
             "calendar_command",
             "jira_project",

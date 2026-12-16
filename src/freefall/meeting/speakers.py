@@ -299,6 +299,53 @@ class SpeakerRegistry:
             self._session_seen.clear()
             self._next_anon = 1
 
+    def embed_audio(self, pcm16_16k: bytes) -> list[float] | None:
+        vec = self.embedder.embed(pcm16_16k)
+        return _l2_normalize(vec) if vec else None
+
+    def match_enrolled(self, vec: list[float], *, threshold: float | None = None) -> str | None:
+        """Match an already-computed embedding against enrolled named speakers only."""
+        if not vec:
+            return None
+        thresh = self.enrolled_threshold if threshold is None else float(threshold)
+        with self._lock:
+            best_name: str | None = None
+            best_score = -1.0
+            for name, prof in self._enrolled.items():
+                score = cosine_similarity(vec, prof.embedding)
+                if score > best_score:
+                    best_score = score
+                    best_name = name
+            if best_name is not None and best_score >= thresh:
+                if best_name not in self._session_seen:
+                    self._session_seen.append(best_name)
+                return best_name
+            return None
+
+    def enroll_embedding(self, name: str, vec: list[float]) -> dict[str, Any]:
+        """Save or blend an utterance's voice embedding under `name` in `voices.json`."""
+        clean = " ".join((name or "").splitlines()).strip()[:64]
+        if not clean:
+            raise ValueError("speaker name cannot be empty")
+        if clean.lower() == "room":
+            raise ValueError("speaker name cannot be reserved label 'Room'")
+        norm_vec = _l2_normalize(vec)
+        with self._lock:
+            if clean in self._enrolled:
+                self._enrolled[clean].update(norm_vec, weight=0.35)
+            else:
+                self._enrolled[clean] = SpeakerProfile(
+                    name=clean,
+                    embedding=norm_vec,
+                    count=1,
+                    enrolled=True,
+                    updated_at=time.time(),
+                )
+            self._save_locked()
+            if clean not in self._session_seen and clean.lower() != "me":
+                self._session_seen.append(clean)
+            return {"name": clean, "persisted": True, **self.list_speakers()}
+
     def identify(self, pcm16_16k: bytes) -> str | None:
         """Return a speaker label (named voice or `Speaker N`), or None if audio too short/embedder unavailable."""
         vec = self.embedder.embed(pcm16_16k)

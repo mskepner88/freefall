@@ -261,3 +261,67 @@ def test_session_rollover_end_and_history_endpoints(tmp_path: Path):
             # Path traversal attempts are refused with 404
             assert httpx.get(f"{srv.base_url}/sessions/..%2Fetc", headers=headers).status_code == 404
             assert httpx.get(f"{srv.base_url}/sessions/nonexistent-session", headers=headers).status_code == 404
+
+
+def test_tag_line_learns_voice_and_polishes_transcript(tmp_path: Path):
+    def respond(payload):
+        sys_msg = payload["messages"][0]["content"].lower()
+        if "clean up raw live speech-to-text" in sys_msg:
+            return chat_completion_reply("We should go directly into the Xuron SSO site for CMEsquared.")
+        return chat_completion_reply(json.dumps({"actions": []}))
+
+    with FakeOpenAIServer(respond) as llm:
+        voices_file = tmp_path / "voices.json"
+        registry = SpeakerRegistry(voices_path=voices_file, embedder=_DeterministicEmbedder())
+        cfg = MeetingConfig(
+            host="127.0.0.1",
+            port=0,
+            notes_dir=str(tmp_path / "meetings"),
+            llm_base_url=llm.base_url,
+            llm_model="fake-local",
+            reviewer_model="fake-local",
+            extract_every_seconds=3600,
+            speaker_id=True,
+            polish=True,
+            voices_path=str(voices_file),
+        )
+        brain = MeetingBrain(
+            cfg,
+            transcriber=Transcriber("fake:go directly into the Zeran SSO site for seeing me square"),
+            extractor=ActionExtractor(llm_base_url=llm.base_url, llm_model="fake-local", llm_key=""),
+            safety_checker=SafetyChecker(llm_base_url=llm.base_url, reviewer_model="fake-local", llm_key=""),
+            speaker_registry=registry,
+        )
+
+        with MeetingServer(cfg, token=VALID_TOKEN, brain=brain) as srv:
+            headers = {"Authorization": f"Bearer {VALID_TOKEN}"}
+
+            # Utterance arrives on Me channel (mic-only conference room / laptop speakers)
+            brain.enqueue_audio(Chunk(source="me", t_start=1.0, pcm16_mono_16k=b"B" * 128000))
+            assert httpx.post(f"{srv.base_url}/flush", headers=headers).status_code == 200
+
+            notes = httpx.get(f"{srv.base_url}/notes", headers=headers).json()["lines"]
+            me_line = next(ln for ln in notes if "Xuron SSO site for CMEsquared" in ln)
+            assert "] Me: " in me_line
+
+            # Tag that single line as "Ian Nott" and learn his voiceprint
+            tag_resp = httpx.post(
+                f"{srv.base_url}/notes/tag-line",
+                headers=headers,
+                json={"line": me_line, "speaker": "Ian Nott", "remember_voice": True},
+            )
+            assert tag_resp.status_code == 200
+            assert tag_resp.json()["persisted"] is True
+
+            # Verify line was updated in notes.md
+            notes_after = httpx.get(f"{srv.base_url}/notes", headers=headers).json()["lines"]
+            assert any(
+                "] Ian Nott: We should go directly into the Xuron SSO site for CMEsquared." in ln for ln in notes_after
+            )
+
+            # Next mic-only utterance from Ian's voice (b"B") auto-tags as Ian Nott!
+            brain.enqueue_audio(Chunk(source="me", t_start=5.0, pcm16_mono_16k=b"B" * 128000))
+            assert httpx.post(f"{srv.base_url}/flush", headers=headers).status_code == 200
+            notes_auto = httpx.get(f"{srv.base_url}/notes", headers=headers).json()["lines"]
+            ian_lines = [ln for ln in notes_auto if "] Ian Nott: " in ln]
+            assert len(ian_lines) == 2

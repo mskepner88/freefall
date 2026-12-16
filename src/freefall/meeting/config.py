@@ -36,7 +36,7 @@ def validate_stt_spec(spec: str) -> str:
         raise ValueError("meeting stt spec cannot be empty")
     raw = spec.strip()
     vendor, rest = split_spec(raw)
-    if vendor == "whisper-local":
+    if vendor in ("whisper-local", "mlx-whisper"):
         return raw
     if vendor == "fake":
         return raw
@@ -75,6 +75,8 @@ class MeetingConfig:
     speaker_id: bool = False
     voices_path: str = ""
     factcheck: bool = False
+    polish: bool = False
+    vocabulary_path: str = ""
     coach_mode: str = "off"
     calendar_command: list[str] = field(default_factory=list)
 

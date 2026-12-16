@@ -90,10 +90,12 @@ class MeetingNotes:
         clean = _clean_single_line(segment.text)
         if not clean:
             return ""
-        if segment.source == "me":
+        if segment.speaker:
+            label = _clean_single_line(segment.speaker)
+        elif segment.source == "me":
             label = "Me"
         else:
-            label = _clean_single_line(segment.speaker) if segment.speaker else "Room"
+            label = "Room"
         line = f"[{format_timestamp(segment.t)}] {label}: {clean}"
         with self._lock:
             self._segments.append(segment)
@@ -136,6 +138,52 @@ class MeetingNotes:
                     os.chmod(tmp, 0o600)
                     os.replace(tmp, self.notes_path)
         return replaced
+
+    def relabel_line(self, exact_line: str, new_speaker: str) -> str | None:
+        """Relabel a single `[HH:MM:SS] Speaker: text` line in `notes.md` and in-memory segments."""
+        target = _clean_single_line(exact_line)
+        new_clean = _clean_single_line(new_speaker)
+        if not target or not new_clean or "] " not in target:
+            return None
+        prefix, rest = target.split("] ", 1)
+        if ": " not in rest:
+            return None
+        _old_speaker, body = rest.split(": ", 1)
+        updated_line = f"{prefix}] {new_clean}: {body}"
+        if updated_line == target:
+            return updated_line
+        with self._lock:
+            matched = False
+            if self.notes_path.is_file():
+                lines = self.notes_path.read_text(encoding="utf-8").splitlines()
+                new_lines: list[str] = []
+                for ln in lines:
+                    if not matched and ln.strip() == target:
+                        new_lines.append(updated_line)
+                        matched = True
+                    else:
+                        new_lines.append(ln)
+                if matched:
+                    tmp = self.notes_path.with_suffix(".tmp")
+                    fd = os.open(tmp, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+                    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                        fh.write("\n".join(new_lines) + "\n")
+                        fh.flush()
+                    os.chmod(tmp, 0o600)
+                    os.replace(tmp, self.notes_path)
+            if not matched:
+                return None
+            # Also update matching in-memory segment so future extraction/factcheck sees the right name
+            updated_segments: list[Segment] = []
+            seg_done = False
+            for seg in self._segments:
+                if not seg_done and _clean_single_line(seg.text) == body:
+                    updated_segments.append(replace(seg, speaker=new_clean))
+                    seg_done = True
+                else:
+                    updated_segments.append(seg)
+            self._segments = updated_segments
+            return updated_line
 
     def append_action(self, action_id: int, kind: str, title: str, t: float | None = None) -> str:
         clean_title = _clean_single_line(title)
