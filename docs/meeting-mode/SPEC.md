@@ -55,6 +55,11 @@ Do not change upstream behavior outside meeting mode, except the acting lock in 
    `<llm_base_url>/chat/completions` (non-streaming, temperature 0, 60 s timeout) through the guarded client, asking for JSON
    `{"actions":[{"kind":"coding|jira|email|note","title":str,"details":str,"owner":str|null,"to":[str]|null}]}`.
    Accept fenced JSON; drop malformed items; dedupe by normalized title; at most 5 new per call. Errors are logged; the meeting continues.
+   **Only the owner gives commands:** transcript lines are labeled `Me` (laptop mic) or `Room` (system audio, everyone else).
+   `Room` lines are context only. A *command* is a `Me` line that starts with the wake word (`wake_word = "freefall"`, case-insensitive,
+   leading punctuation ignored) or arrives while push-to-talk is held (client sends `ptt=1` on the chunk). Commands are sent to the model
+   as commands; everything else only yields *proposed* actions. "go ahead" / "approve that" as a command approves the newest action that
+   is waiting for approval; "cancel that" rejects it. No Room line can approve, reject or start anything.
 7. **Never act** (`freefall/safety/meeting_lock.py`): process-wide `MeetingLock` (`activate()`, `release()`, `active()`), activated by
    both `serve` and `client` for their whole run. While active: `freefall.act.executor.Executor.execute` returns an error result
    `"refused: meeting mode never acts"` and calls nothing on its backend; `freefall.act.backend.make_input_backend(live=True)`
@@ -92,6 +97,49 @@ Do not change upstream behavior outside meeting mode, except the acting lock in 
     brain needs no TCC permissions), local Whisper server on the brain at 127.0.0.1:8178, model server on the brain, BlackHole fallback,
     config examples, and a clear "macOS pieces not tested" note.
 
+14. **Live view** (`meeting/events.py` + server): an in-process event bus. The brain publishes `segment`, `action` (new or state change),
+    `activity` (what the brain is doing now: transcribing, extracting, running action #n, reviewing), and `safety` events. `GET /events`
+    is a Server-Sent Events stream (same auth as other endpoints, heartbeat every 15 s, last 200 events replayed on connect with
+    `Last-Event-ID` support). `/panel` becomes the live view: current activity line, live transcript tail, queue, finished actions and
+    approvals, updated from `/events` without polling. The laptop client opens it in a small browser window; it can be screen-shared.
+15. **Safety check before every action** (`meeting/safety.py`): before any dispatcher runs, (a) a rule list refuses or escalates:
+    refuse anything that would send an email or message, make a payment or purchase, delete files or branches, push to a default
+    branch, merge a PR, enter credentials, or touch a repo outside `coding_repo`; escalate (needs a spoken "go ahead" or a panel tap even
+    when `auto_start_coding` is on) anything mentioning production, customers, patients, PHI, secrets or tokens; then (b) an optional
+    small local reviewer model (`reviewer_model`, same loopback endpoint, empty = off) answers `{"verdict":"allow|escalate|refuse","reason":str}`.
+    The stricter of the two wins; reviewer errors count as `escalate`. Every decision is a `safety` event and is written to `actions.jsonl`.
+    (Skydive's activation-probe classifier is not reproducible with local models and is not attempted.)
+
+## Skydive demo feature map
+
+Source: the OpenAI "Skydive" launch transcript. Mapped to this two-machine design (MacBook client, Mac Studio brain).
+
+| Demonstrated feature | Decision | Reason |
+|---|---|---|
+| Always-listening voice control, "Hey Skydive" | **In** (items 6, 11) | Wake word or push-to-talk from the owner's mic only; Room audio is context. |
+| Tells commands from background conversation | **In** (item 6) | Done with Me/Room labels plus wake word, not model guesswork; more predictable on a work call. |
+| Live notes while people talk | **In** (items 4-5) | Core of meeting mode. |
+| Drafting an email, then waiting for "go ahead and send it" | **In, changed** (items 9, 15) | Emails are drafts opened on the MacBook; Freefall never sends. "Go ahead" approves the draft step only. |
+| Higher-level tasks end to end while you steer | **In** (items 8-9, 15) | Background coding (draft PRs) and Jira drafts, steered by approve/reject/cancel. |
+| Two-stage safety check before actions | **In, changed** (item 15) | Rule list plus small local reviewer; the activation probe is not reproducible. |
+| Seeing what it is doing as it works | **In** (item 14) | Live view over Tailscale with activity, queue and approvals. |
+| Drawing ideas live in Excalidraw while people talk | **Phase 2 (next PR)** | Live Mermaid/Excalidraw diagrams from the transcript with voice edits ("make that red", "bigger", "remove that"); needs a vendored renderer and a diagram-edit grammar. Follow-up issue. |
+| Drawing anywhere on the screen (labels, winning move, ideas) | **Phase 2 (next PR)** | Transparent click-through overlay on the MacBook (AppKit) driven by brain draw events; macOS-only, needs native code. Follow-up issue. |
+| Write in red / bigger / get rid of that (on-screen ink) | **Phase 2** | Same overlay plus the diagram edit grammar. |
+| Using any app: Gmail, Illustrator, Premiere, Photo Booth, Finder video scrubbing, unseen apps | **Phase 2, design only** | Needs a MacBook screen stream to the brain and a click relay back, which conflicts with "never act during a call". Interfaces below; not built. |
+| Hanging up / ending the call for you | **Not a goal** | Acting in Zoom during a call is out of scope by rule. |
+| 300+ clicks per minute "fastest" mode | **Not a goal** | Speed for its own sake; local models on the Studio cannot and need not match it. |
+| Playing games (2048) live | **Not a goal** | No value for meetings. |
+| Webcam scenes (rock-paper-scissors, labels over people, auto photo) | **Not a goal** | Camera understanding is out of scope for meeting notes. |
+| No retention / no training on audio and video | **In, local** | Everything stays on the owner's machines; notes are kept on purpose, audio chunks are not stored. |
+
+## Phase 2 interfaces (design only, not built in this PR)
+
+- `ScreenStream` (laptop -> brain): `POST /screen` JPEG frames at most 2 fps from one chosen app window (ScreenCaptureKit window filter), only while the user has turned on "Share screen with brain" in the live view; never during meeting mode by default.
+- `ActionRelay` (brain -> laptop): the brain sends upstream Freefall command lines (`click #N`, `type "..."`, `press cmd+s`) over `/events` as `relay` events; the laptop executes them with the existing `freefall.act` executor only when the MeetingLock is off, the user enabled Drive for that session, and each risky line passed item 15 and a tap.
+- `DrawLayer` (brain -> laptop): `draw` events (`{"op":"ink|text|box|arrow|clear","points":[...],"color":str,"size":int,"id":str}`) rendered by a transparent, click-through, always-on-top overlay window; `clear` by id or all. Never takes input focus.
+- `Diagram` (brain -> laptop): `diagram` events carrying full Mermaid source plus a version; voice edits are commands mapped to ops (`recolor`, `resize`, `remove`, `add`, `connect`) applied to a node-id model on the brain, then re-emitted.
+
 ## Acceptance tests (pytest, must pass on Linux; files under tests/meeting/)
 
 - **AT1 notes:** FakeSource + `fake:` stt -> `notes.md` mode 0600, header, lines matching `^\[\d\d:\d\d:\d\d\] (Me|Room): ` in order.
@@ -104,6 +152,9 @@ Do not change upstream behavior outside meeting mode, except the acting lock in 
 - **AT8 email:** `.eml` has `X-Unsent: 1`, To, Subject; static scan finds no `smtplib`, `sendmail`, `osascript` or "send message" in `src/freefall/meeting/`; client opens an approved draft via a mocked opener and posts done.
 - **AT9 server:** bind refuses `0.0.0.0`, `192.168.1.5`, `example.com`; accepts `127.0.0.1` and `100.91.1.5` (validation only); no token -> 401; wrong token -> 401; panel cookie POST without `X-Freefall-Panel` -> 403; short token refused at start.
 - **AT10 end to end:** serve on 127.0.0.1 (fake stt, fake model server) + `client --audio fake:<wav> --once`: notes and actions exist on the server side; `freefall meeting start --audio fake:<wav> --stt fake:hello --llm-url http://127.0.0.1:<port>/v1 --no-panel --once` exits 0.
+- **AT12 owner-only commands:** a Room line "freefall send the email" and a Room "go ahead" change nothing; a Me line "Freefall, file a Jira card for the login bug" yields a jira action; Me "go ahead" approves the newest waiting action; a Me line without the wake word yields only proposals; ptt=1 without the wake word counts as a command.
+- **AT13 live view:** connecting to `/events` with the token receives replayed events then a new `action` event within 2 s of a queue change; without token -> 401; `Last-Event-ID` replays only newer events.
+- **AT14 safety:** rules refuse "merge the PR", "send the email now" and "delete the branch" actions; escalate "fix the production login for patients" even with `auto_start_coding=true`; a fake reviewer returning refuse wins over rule allow; reviewer timeout -> escalate; every decision appears as a `safety` event.
 - **AT11 no regressions:** the existing suite has no new failures against the baseline on the same box.
 
 ## Out of scope / honest limits
