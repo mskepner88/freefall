@@ -37,6 +37,48 @@ final class PanelWindowController: NSObject {
 }
 
 @MainActor
+final class MainWindowController {
+    private var window: NSWindow?
+    private let controller: MeetingController
+    private let onOpenSettings: () -> Void
+    private let onQuit: () -> Void
+
+    init(
+        controller: MeetingController,
+        onOpenSettings: @escaping () -> Void,
+        onQuit: @escaping () -> Void
+    ) {
+        self.controller = controller
+        self.onOpenSettings = onOpenSettings
+        self.onQuit = onQuit
+    }
+
+    func open() {
+        if window == nil {
+            let view = MenuBarPopoverView(
+                controller: controller,
+                onOpenSettings: onOpenSettings,
+                onQuit: onQuit
+            )
+            let hosting = NSHostingController(rootView: view)
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 360, height: 420),
+                styleMask: [.titled, .closable, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.title = "Freefall Meeting"
+            win.isReleasedWhenClosed = false
+            win.contentViewController = hosting
+            win.center()
+            self.window = win
+        }
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+@MainActor
 final class SettingsWindowController {
     private var window: NSWindow?
     private let controller: MeetingController
