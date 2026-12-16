@@ -71,3 +71,46 @@ def test_at9_auth_cookie_and_csrf_enforcement(tmp_path):
             r_ok = http.post(f"{srv.base_url}/actions/{item.id}/reject", headers={"X-Freefall-Panel": "1"})
             assert r_ok.status_code == 200
             assert r_ok.json()["action"]["state"] == "rejected"
+
+
+def test_at9_serve_sigterm_exits_cleanly(tmp_path):
+    import os
+    import signal
+    import subprocess
+    import sys
+    import time
+
+    env = {**os.environ, "FREEFALL_MEETING_TOKEN": VALID_TOKEN}
+    proc = subprocess.Popen(
+        [
+            sys.executable,
+            "-m",
+            "freefall.cli",
+            "meeting",
+            "serve",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--stt",
+            "fake:ok",
+            "--notes-dir",
+            str(tmp_path / "m"),
+        ],
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert proc.stdout is not None
+        line = proc.stdout.readline()
+        assert "meeting brain listening on" in line
+        time.sleep(0.1)
+        proc.send_signal(signal.SIGTERM)
+        rc = proc.wait(timeout=5.0)
+        assert rc == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5.0)

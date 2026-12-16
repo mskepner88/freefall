@@ -79,9 +79,14 @@ def _overrides_from_args(args, names: tuple[str, ...]) -> dict[str, object]:
 def _install_stop_handlers(stop_fn) -> None:
     if threading.current_thread() is not threading.main_thread():
         return
+    stopping = threading.Event()
 
     def _handler(_signum, _frame):
-        stop_fn()
+        if stopping.is_set():
+            return
+        stopping.set()
+        # Run shutdown off the main thread so HTTPServer.shutdown() never deadlocks serve_forever().
+        threading.Thread(target=stop_fn, name="meeting-signal-stop", daemon=True).start()
 
     for sig in (signal.SIGINT, signal.SIGTERM):
         try:
