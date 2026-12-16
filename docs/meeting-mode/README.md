@@ -132,15 +132,14 @@ export FREEFALL_MEETING_TOKEN="..."
 .venv/bin/freefall meeting serve
 ```
 
-> **Shared Mac Studio / Tailscale ACL note:** If Tailscale ACLs restrict port `8790` on the Mac Studio (or if you prefer not to expose port `8790` to other tailnet nodes), bind the brain to `127.0.0.1` on the Studio and tunnel from your MacBook over SSH:
+> **Shared Mac Studio / Tailscale ACL note:** If Tailscale ACLs restrict port `8790` on the Mac Studio (or if you prefer not to expose port `8790` to other tailnet nodes), bind the brain to `127.0.0.1` on the Studio and pass `--ssh` on the MacBook client so it manages the encrypted loopback tunnel automatically:
 >
 > ```bash
 > # On Mac Studio:
 > FREEFALL_MEETING_TOKEN="..." .venv/bin/freefall meeting serve --host 127.0.0.1 --port 8790 --stt parakeet:v3 --llm-model gemma4:26b-mlx
 >
-> # On MacBook (in another terminal):
-> ssh -N -L 127.0.0.1:8790:127.0.0.1:8790 <user>@100.91.1.5
-> FREEFALL_MEETING_TOKEN="..." .venv/bin/freefall meeting client --server http://127.0.0.1:8790
+> # On MacBook (single command, optional --ptt for silent Spacebar push-to-talk):
+> FREEFALL_MEETING_TOKEN="..." .venv/bin/freefall meeting client --ssh <user>@100.91.1.5 --audio mac --ptt
 > ```
 
 ### Start the client (MacBook)

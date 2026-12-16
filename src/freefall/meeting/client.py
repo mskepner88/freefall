@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import logging
 import os
+import select
+import socket
 import subprocess
 import sys
 import threading
@@ -22,7 +24,7 @@ from urllib.parse import quote
 import httpx
 
 from ..safety.meeting_lock import MeetingLock
-from .audio import AudioSource, Chunk, make_audio_source
+from .audio import AudioSource, Chunk, PushToTalkState, make_audio_source, pcm16_rms
 from .config import MIN_TOKEN_LEN, MeetingConfig
 from .egress import EgressRefused, guarded_client, normalize_origin
 
@@ -39,6 +41,166 @@ def default_open_draft(path: Path) -> None:
     subprocess.run(cmd, shell=False, check=True, timeout=15)
 
 
+def _pick_free_loopback_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def build_ssh_tunnel_argv(ssh_host: str, local_port: int, remote_port: int) -> list[str]:
+    return [
+        "ssh",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "ExitOnForwardFailure=yes",
+        "-o",
+        "ServerAliveInterval=15",
+        "-o",
+        "ServerAliveCountMax=3",
+        "-N",
+        "-L",
+        f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
+        ssh_host,
+    ]
+
+
+class SSHTunnel:
+    """Manages an encrypted `ssh -N -L` loopback tunnel to a remote brain host."""
+
+    def __init__(self, ssh_host: str, *, remote_port: int = 8790, local_port: int = 0, connect_timeout_s: float = 8.0):
+        if not (ssh_host or "").strip():
+            raise ValueError("ssh_host cannot be empty")
+        self.ssh_host = ssh_host.strip()
+        self.remote_port = int(remote_port)
+        self.local_port = int(local_port) if local_port > 0 else _pick_free_loopback_port()
+        self.connect_timeout_s = float(connect_timeout_s)
+        self._proc: subprocess.Popen[bytes] | None = None
+
+    @property
+    def server_url(self) -> str:
+        return f"http://127.0.0.1:{self.local_port}"
+
+    def start(self) -> str:
+        argv = build_ssh_tunnel_argv(self.ssh_host, self.local_port, self.remote_port)
+        self._proc = subprocess.Popen(
+            argv,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+        )
+        deadline = time.monotonic() + self.connect_timeout_s
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                err = (self._proc.stderr.read().decode("utf-8", errors="replace") if self._proc.stderr else "").strip()
+                raise RuntimeError(f"SSH tunnel to {self.ssh_host} exited early: {err or self._proc.returncode}")
+            try:
+                with socket.create_connection(("127.0.0.1", self.local_port), timeout=0.25):
+                    return self.server_url
+            except OSError:
+                time.sleep(0.1)
+        self.close()
+        raise RuntimeError(f"timed out waiting for SSH tunnel to {self.ssh_host} on 127.0.0.1:{self.local_port}")
+
+    def close(self) -> None:
+        if self._proc is None:
+            return
+        try:
+            if self._proc.poll() is None:
+                self._proc.terminate()
+                try:
+                    self._proc.wait(timeout=3.0)
+                except subprocess.TimeoutExpired:
+                    self._proc.kill()
+                    self._proc.wait(timeout=2.0)
+        finally:
+            self._proc = None
+
+    def __enter__(self) -> SSHTunnel:
+        self.start()
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.close()
+
+
+class TerminalPTTListener:
+    """Optional terminal key listener (Space/p toggles PTT, q quits). Needs no macOS Input Monitoring."""
+
+    def __init__(self, ptt_state: PushToTalkState, *, on_quit: Callable[[], None] | None = None):
+        self.ptt_state = ptt_state
+        self._on_quit = on_quit
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._saved_termios: Any = None
+        self._fd: int | None = None
+
+    def start(self) -> bool:
+        if sys.platform == "win32" or not sys.stdin.isatty():
+            return False
+        try:
+            import termios
+            import tty
+
+            self._fd = sys.stdin.fileno()
+            self._saved_termios = termios.tcgetattr(self._fd)
+            tty.setcbreak(self._fd)
+        except Exception:
+            self._fd = None
+            self._saved_termios = None
+            return False
+
+        print("[meeting] Silent PTT ready: press Space or 'p' to toggle owner command mode, 'q' to quit.", flush=True)
+        self._thread = threading.Thread(target=self._loop, name="meeting-ptt", daemon=True)
+        self._thread.start()
+        return True
+
+    def _loop(self) -> None:
+        assert self._fd is not None
+        while not self._stop.is_set():
+            try:
+                ready, _, _ = select.select([self._fd], [], [], 0.2)
+            except (OSError, ValueError):
+                return
+            if not ready:
+                continue
+            try:
+                ch = os.read(self._fd, 1).decode("utf-8", errors="ignore")
+            except OSError:
+                return
+            if ch in (" ", "p", "P"):
+                now = self.ptt_state.toggle()
+                label = "ON (next mic chunk is an owner command)" if now else "OFF"
+                print(f"[meeting] PTT {label}", flush=True)
+            elif ch in ("q", "Q"):
+                if self._on_quit is not None:
+                    self._on_quit()
+                return
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if self._fd is not None and self._saved_termios is not None:
+            try:
+                import termios
+
+                termios.tcsetattr(self._fd, termios.TCSADRAIN, self._saved_termios)
+            except Exception:
+                pass
+            self._fd = None
+            self._saved_termios = None
+
+    def __enter__(self) -> TerminalPTTListener:
+        self.start()
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.stop()
+
+
 class MeetingClient:
     """Laptop audio streamer + local email draft opener."""
 
@@ -53,6 +215,9 @@ class MeetingClient:
         draft_opener: Callable[[Path], None] | None = None,
         draft_dir: str | Path | None = None,
         poll_interval_s: float = DEFAULT_POLL_INTERVAL_S,
+        silence_rms: float | None = None,
+        ptt_state: PushToTalkState | None = None,
+        enable_terminal_ptt: bool = False,
     ):
         if not (config.server or "").strip():
             raise ValueError("meeting client requires --server / meeting.server URL")
@@ -69,12 +234,16 @@ class MeetingClient:
         self._draft_opener = draft_opener or default_open_draft
         self.draft_dir = Path(draft_dir).expanduser() if draft_dir else Path.home() / ".freefall" / "meeting-drafts"
         self.poll_interval_s = float(poll_interval_s)
+        self.silence_rms = float(config.silence_rms if silence_rms is None else silence_rms)
+        self.ptt_state = ptt_state or PushToTalkState()
+        self.enable_terminal_ptt = bool(enable_terminal_ptt)
 
         self._stop_event = threading.Event()
         self._opened_ids: set[int] = set()
         self._opened_lock = threading.Lock()
         self.chunks_sent = 0
         self.chunks_dropped = 0
+        self.chunks_silent_skipped = 0
 
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.token}"}
@@ -82,6 +251,9 @@ class MeetingClient:
     def _post_chunk(self, client: httpx.Client, chunk: Chunk, captured_mono: float) -> bool:
         if time.monotonic() - captured_mono > MAX_CHUNK_AGE_S:
             self.chunks_dropped += 1
+            return False
+        if self.silence_rms > 0 and not chunk.ptt and pcm16_rms(chunk.pcm16_mono_16k) < self.silence_rms:
+            self.chunks_silent_skipped += 1
             return False
 
         url = f"{self.server_url}/audio?source={chunk.source}&t={chunk.t_start:.3f}&ptt={1 if chunk.ptt else 0}"
@@ -196,11 +368,16 @@ class MeetingClient:
                     log.warning("could not open approval panel in browser: %s", exc)
 
             source = self._audio_source or make_audio_source(
-                self.config.audio, chunk_seconds=float(self.config.chunk_seconds)
+                self.config.audio,
+                chunk_seconds=float(self.config.chunk_seconds),
+                ptt_state=self.ptt_state,
             )
             poll_thread = threading.Thread(target=self._poll_loop, name="meeting-email-poll", daemon=True)
             if not once:
                 poll_thread.start()
+            ptt_listener = TerminalPTTListener(self.ptt_state, on_quit=self.stop) if self.enable_terminal_ptt else None
+            if ptt_listener is not None:
+                ptt_listener.start()
 
             try:
                 with guarded_client([self.server_url], timeout=30.0) as http, source:
@@ -212,6 +389,8 @@ class MeetingClient:
                         self._wait_server_idle(http, timeout=idle_timeout_s)
             finally:
                 self._stop_event.set()
+                if ptt_listener is not None:
+                    ptt_listener.stop()
                 if not once:
                     poll_thread.join(timeout=2.0)
         return 0

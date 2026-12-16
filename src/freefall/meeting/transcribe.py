@@ -6,6 +6,7 @@ import asyncio
 from dataclasses import dataclass
 from typing import Literal
 
+from ..audio import local_speech
 from ..audio.stt import make_stt
 from ..config import Config
 from .audio import TARGET_RATE, Chunk
@@ -31,6 +32,11 @@ class Transcriber:
     @property
     def name(self) -> str:
         return getattr(self._stt, "name", self.spec)
+
+    def preload(self) -> None:
+        """Warm up an on-device ONNX STT model in the background so the first chunk is fast."""
+        if local_speech.is_local(self.spec) and local_speech.installed(self.spec):
+            local_speech.preload(self.spec)
 
     async def transcribe_async(self, chunk: Chunk) -> Segment | None:
         if not chunk.pcm16_mono_16k:

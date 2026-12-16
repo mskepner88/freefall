@@ -78,6 +78,7 @@ class ActionQueue:
                 llm_key=self.config.resolve_llm_key(),
                 coding_repo=self.config.coding_repo,
                 event_bus=event_bus,
+                reasoning_effort=self.config.reasoning_effort,
             )
         )
         self._custom_runner = runner
@@ -361,6 +362,82 @@ class ActionQueue:
             changes: dict[str, Any] = {"state": "rejected"}
             if reason:
                 changes["error"] = reason
+            self._update_locked(item, **changes)
+            return item
+
+    def edit(
+        self,
+        action_id: int,
+        *,
+        title: str | None = None,
+        details: str | None = None,
+        to: list[str] | None = None,
+    ) -> ActionItem:
+        """Edit a waiting action's title, details, or recipients, re-running the safety check."""
+        with self._lock:
+            item = self._actions.get(action_id)
+            if item is None:
+                raise KeyError(f"unknown action #{action_id}")
+            if item.state not in ("proposed", "draft_ready"):
+                raise ValueError(f"action #{action_id} cannot be edited from state {item.state!r}")
+            new_title = item.title if title is None else title.strip()
+            if not new_title:
+                raise ValueError("action title cannot be empty")
+            new_details = item.details if details is None else details.strip()
+            new_to = item.to if to is None else ([addr.strip() for addr in to if addr.strip()] or None)
+            kind = item.kind
+            owner = item.owner
+
+        decision = self.safety_checker.evaluate(
+            action_id=action_id,
+            kind=kind,
+            title=new_title,
+            details=new_details,
+        )
+
+        with self._lock:
+            item = self._actions[action_id]
+            if item.state not in ("proposed", "draft_ready"):
+                raise ValueError(f"action #{action_id} cannot be edited from state {item.state!r}")
+            self._append_journal(
+                {
+                    "op": "safety",
+                    "id": item.id,
+                    "ts": time.time(),
+                    **decision.to_dict(),
+                }
+            )
+            changes: dict[str, Any] = {
+                "title": new_title,
+                "details": new_details,
+                "to": new_to,
+                "safety_verdict": decision.verdict,
+                "safety_reason": decision.reason,
+            }
+            if decision.verdict == "refuse":
+                changes["state"] = "rejected"
+                changes["error"] = decision.reason
+            else:
+                changes["error"] = None
+                if kind == "jira" and self._custom_runner is None:
+                    draft = write_jira_draft(
+                        self.session_dir,
+                        item.id,
+                        new_title,
+                        new_details,
+                        project=self.config.jira_project,
+                        owner=owner,
+                    )
+                    changes["draft_path"] = str(draft)
+                elif kind == "email" and self._custom_runner is None:
+                    draft = write_email_draft(
+                        self.session_dir,
+                        item.id,
+                        new_title,
+                        new_details,
+                        to=new_to,
+                    )
+                    changes["draft_path"] = str(draft)
             self._update_locked(item, **changes)
             return item
 

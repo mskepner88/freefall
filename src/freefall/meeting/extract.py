@@ -13,6 +13,7 @@ import logging
 import re
 import string
 from dataclasses import dataclass
+from difflib import SequenceMatcher
 from typing import Literal
 
 from .egress import guarded_client
@@ -98,6 +99,45 @@ def classify_segment(segment: Segment, wake_word: str = "freefall") -> CommandMa
     if phrase in _REJECT_PHRASES or phrase.startswith("cancel that ") or phrase.startswith("reject that "):
         return CommandMatch(is_command=True, command_text=cmd_text, directive="reject")
     return CommandMatch(is_command=True, command_text=cmd_text, directive="command")
+
+
+def is_probable_echo(
+    me_segment: Segment,
+    recent_room_segments: list[Segment],
+    *,
+    window_s: float = 4.0,
+    threshold: float = 0.72,
+) -> bool:
+    """Detect likely acoustic speaker bleed where Room audio leaks into the Me mic.
+
+    Explicit push-to-talk (`ptt=True`) is never suppressed as echo.
+    """
+    if me_segment.source != "me" or me_segment.ptt:
+        return False
+    me_norm = _normalize_phrase(me_segment.text)
+    if not me_norm:
+        return False
+    me_words = set(me_norm.split())
+    for room in recent_room_segments:
+        if room.source != "room":
+            continue
+        if abs(me_segment.t - room.t) > window_s:
+            continue
+        room_norm = _normalize_phrase(room.text)
+        if not room_norm:
+            continue
+        if me_norm == room_norm:
+            return True
+        if len(me_norm) >= 8 and me_norm in room_norm:
+            return True
+        room_words = set(room_norm.split())
+        if me_words and room_words:
+            overlap = len(me_words & room_words) / max(len(me_words), len(room_words))
+            if overlap >= threshold:
+                return True
+        if SequenceMatcher(None, me_norm, room_norm).ratio() >= threshold:
+            return True
+    return False
 
 
 def _strip_json_fences(raw: str) -> str:
@@ -193,19 +233,24 @@ class ActionExtractor:
         llm_model: str,
         llm_key: str | None = None,
         wake_word: str = "freefall",
+        reasoning_effort: str = "none",
         timeout_s: float = 60.0,
     ):
         self.llm_base_url = llm_base_url.rstrip("/")
         self.llm_model = llm_model
         self.llm_key = llm_key
         self.wake_word = wake_word
+        self.reasoning_effort = (reasoning_effort or "").strip()
         self.timeout_s = float(timeout_s)
         self._seen_titles: set[str] = set()
+        self._seen_display_titles: list[str] = []
 
     def remember_title(self, title: str) -> None:
-        norm = normalize_title(title)
-        if norm:
+        clean = (title or "").strip()
+        norm = normalize_title(clean)
+        if norm and norm not in self._seen_titles:
             self._seen_titles.add(norm)
+            self._seen_display_titles.append(clean)
 
     def _build_user_prompt(self, segments: list[Segment], commands: list[tuple[Segment, str]]) -> str:
         lines = []
@@ -218,6 +263,10 @@ class ActionExtractor:
             parts.append("\nOwner commands (explicitly spoken by Me):")
             for seg, cmd_text in commands:
                 parts.append(f"[{format_timestamp(seg.t)}] COMMAND: {cmd_text}")
+        if self._seen_display_titles:
+            parts.append("\nAlready queued actions (do NOT repeat or rephrase these):")
+            for existing in self._seen_display_titles[-30:]:
+                parts.append(f"- {existing}")
         return "\n".join(parts)
 
     def extract(
@@ -236,7 +285,7 @@ class ActionExtractor:
         headers = {"content-type": "application/json"}
         if self.llm_key:
             headers["authorization"] = f"Bearer {self.llm_key}"
-        payload = {
+        payload: dict[str, object] = {
             "model": self.llm_model,
             "temperature": 0,
             "stream": False,
@@ -245,6 +294,8 @@ class ActionExtractor:
                 {"role": "user", "content": self._build_user_prompt(segments, cmd_list)},
             ],
         }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
         try:
             with guarded_client([self.llm_base_url], timeout=self.timeout_s) as client:
                 resp = client.post(f"{self.llm_base_url}/chat/completions", headers=headers, json=payload)
@@ -264,6 +315,7 @@ class ActionExtractor:
             if not norm or norm in self._seen_titles:
                 continue
             self._seen_titles.add(norm)
+            self._seen_display_titles.append(action.title)
             unique.append(action)
             if len(unique) >= MAX_NEW_PER_CALL:
                 break

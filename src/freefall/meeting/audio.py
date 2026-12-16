@@ -7,6 +7,7 @@ Yields `Chunk(source, t_start, pcm16_mono_16k, ptt)` where `source` is `"me"`
 from __future__ import annotations
 
 import array
+import math
 import queue
 import sys
 import threading
@@ -19,6 +20,42 @@ from ..audio.sources import read_wav, resample
 
 TARGET_RATE = 16000
 SAMPLE_WIDTH = 2  # 16-bit signed little-endian mono
+
+
+def pcm16_rms(pcm: bytes) -> float:
+    """Compute RMS amplitude (0..32768) of mono PCM16LE bytes."""
+    usable = len(pcm) - (len(pcm) % SAMPLE_WIDTH)
+    if usable <= 0:
+        return 0.0
+    samples = array.array("h")
+    samples.frombytes(pcm[:usable])
+    if not samples:
+        return 0.0
+    mean_sq = sum(s * s for s in samples) / len(samples)
+    return math.sqrt(mean_sq)
+
+
+class PushToTalkState:
+    """Thread-safe push-to-talk toggle shared between terminal UI and live audio capture."""
+
+    def __init__(self, initial: bool = False):
+        self._lock = threading.Lock()
+        self._active = bool(initial)
+
+    @property
+    def active(self) -> bool:
+        with self._lock:
+            return self._active
+
+    def set(self, value: bool) -> bool:
+        with self._lock:
+            self._active = bool(value)
+            return self._active
+
+    def toggle(self) -> bool:
+        with self._lock:
+            self._active = not self._active
+            return self._active
 
 
 @dataclass(frozen=True)
@@ -104,9 +141,16 @@ class FakeSource(AudioSource):
 class MicSource(AudioSource):
     """Microphone-only capture via sounddevice (optional `voice` extra)."""
 
-    def __init__(self, *, chunk_seconds: float = 10.0, device: int | str | None = None):
+    def __init__(
+        self,
+        *,
+        chunk_seconds: float = 10.0,
+        device: int | str | None = None,
+        ptt_state: PushToTalkState | None = None,
+    ):
         self.chunk_seconds = float(chunk_seconds)
         self.device = device
+        self.ptt_state = ptt_state
         self._stop = threading.Event()
 
     def close(self) -> None:
@@ -143,19 +187,28 @@ class MicSource(AudioSource):
                     chunk_start = max(0.0, time.monotonic() - t0)
                 buf.extend(data)
                 if len(buf) >= chunk_bytes:
-                    yield Chunk(source="me", t_start=chunk_start, pcm16_mono_16k=bytes(buf[:chunk_bytes]))
+                    ptt = self.ptt_state.active if self.ptt_state is not None else False
+                    yield Chunk(source="me", t_start=chunk_start, pcm16_mono_16k=bytes(buf[:chunk_bytes]), ptt=ptt)
                     del buf[:chunk_bytes]
                     chunk_start = max(0.0, time.monotonic() - t0)
             if buf:
-                yield Chunk(source="me", t_start=chunk_start, pcm16_mono_16k=bytes(buf))
+                ptt = self.ptt_state.active if self.ptt_state is not None else False
+                yield Chunk(source="me", t_start=chunk_start, pcm16_mono_16k=bytes(buf), ptt=ptt)
 
 
 class BlackHoleSource(AudioSource):
     """Fallback dual capture: default microphone (`me`) + BlackHole virtual input (`room`)."""
 
-    def __init__(self, *, chunk_seconds: float = 10.0, mic_device: int | str | None = None):
+    def __init__(
+        self,
+        *,
+        chunk_seconds: float = 10.0,
+        mic_device: int | str | None = None,
+        ptt_state: PushToTalkState | None = None,
+    ):
         self.chunk_seconds = float(chunk_seconds)
         self.mic_device = mic_device
+        self.ptt_state = ptt_state
         self._stop = threading.Event()
 
     def close(self) -> None:
@@ -193,7 +246,10 @@ class BlackHoleSource(AudioSource):
                 me_start[0] = max(0.0, time.monotonic() - t0)
             me_buf.extend(bytes(indata))
             if len(me_buf) >= chunk_bytes_me:
-                out_q.put(Chunk(source="me", t_start=me_start[0], pcm16_mono_16k=bytes(me_buf[:chunk_bytes_me])))
+                ptt = self.ptt_state.active if self.ptt_state is not None else False
+                out_q.put(
+                    Chunk(source="me", t_start=me_start[0], pcm16_mono_16k=bytes(me_buf[:chunk_bytes_me]), ptt=ptt)
+                )
                 del me_buf[:chunk_bytes_me]
                 me_start[0] = max(0.0, time.monotonic() - t0)
 
@@ -242,11 +298,18 @@ class MacAudioSource(AudioSource):
     Video frames are never stored or transmitted. All macOS imports are lazy.
     """
 
-    def __init__(self, *, chunk_seconds: float = 10.0, mic_device: int | str | None = None):
+    def __init__(
+        self,
+        *,
+        chunk_seconds: float = 10.0,
+        mic_device: int | str | None = None,
+        ptt_state: PushToTalkState | None = None,
+    ):
         if sys.platform != "darwin":
             raise RuntimeError("MacAudioSource is only available on macOS 13+")
         self.chunk_seconds = float(chunk_seconds)
         self.mic_device = mic_device
+        self.ptt_state = ptt_state
         self._stop = threading.Event()
 
     def close(self) -> None:
@@ -278,7 +341,8 @@ class MacAudioSource(AudioSource):
                 me_start[0] = max(0.0, time.monotonic() - t0)
             me_buf.extend(bytes(indata))
             if len(me_buf) >= chunk_bytes:
-                out_q.put(Chunk(source="me", t_start=me_start[0], pcm16_mono_16k=bytes(me_buf[:chunk_bytes])))
+                ptt = self.ptt_state.active if self.ptt_state is not None else False
+                out_q.put(Chunk(source="me", t_start=me_start[0], pcm16_mono_16k=bytes(me_buf[:chunk_bytes]), ptt=ptt))
                 del me_buf[:chunk_bytes]
                 me_start[0] = max(0.0, time.monotonic() - t0)
 
@@ -370,16 +434,21 @@ class MacAudioSource(AudioSource):
             stopped.wait(timeout=5.0)
 
 
-def make_audio_source(spec: str, *, chunk_seconds: float = 10.0) -> AudioSource:
+def make_audio_source(
+    spec: str,
+    *,
+    chunk_seconds: float = 10.0,
+    ptt_state: PushToTalkState | None = None,
+) -> AudioSource:
     """Construct an AudioSource from a spec: mac | mic | blackhole | fake:<a.wav>[,<b.wav>]."""
     raw = (spec or "").strip()
     lower = raw.lower()
     if lower == "mac":
-        return MacAudioSource(chunk_seconds=chunk_seconds)
+        return MacAudioSource(chunk_seconds=chunk_seconds, ptt_state=ptt_state)
     if lower == "mic":
-        return MicSource(chunk_seconds=chunk_seconds)
+        return MicSource(chunk_seconds=chunk_seconds, ptt_state=ptt_state)
     if lower == "blackhole":
-        return BlackHoleSource(chunk_seconds=chunk_seconds)
+        return BlackHoleSource(chunk_seconds=chunk_seconds, ptt_state=ptt_state)
     if lower.startswith("fake:"):
         rest = raw[5:].strip()
         parts = [p.strip() for p in rest.split(",") if p.strip()]

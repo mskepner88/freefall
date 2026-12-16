@@ -63,6 +63,7 @@ class MeetingConfig:
     llm_base_url: str = "http://127.0.0.1:11434/v1"
     llm_model: str = "qwen3:30b"
     llm_key_env: str = ""
+    reasoning_effort: str = "none"
     reviewer_model: str = ""
     stt: str = "whisper-local"
 
@@ -81,8 +82,11 @@ class MeetingConfig:
 
     # Laptop: client settings
     server: str = ""
+    ssh_host: str = ""
+    ssh_remote_port: int = 8790
     audio: str = "mac"
     chunk_seconds: int = 10
+    silence_rms: float = 50.0
 
     # Brain: dispatchers
     coding_cli: str = "claude"
@@ -124,6 +128,10 @@ def _checked_value(key: str, current: Any, value: Any) -> Any:
         if not isinstance(value, int) or isinstance(value, bool):
             raise ConfigError(f"meeting.{key} must be an integer, got {value!r}")
         return value
+    if isinstance(current, float):
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            raise ConfigError(f"meeting.{key} must be a number, got {value!r}")
+        return float(value)
     if isinstance(current, str):
         if not isinstance(value, str):
             raise ConfigError(f"meeting.{key} must be a string, got {value!r}")
@@ -143,6 +151,11 @@ def _coerce_env(current: Any, raw: str, env_name: str) -> Any:
             return int(raw.strip())
         except ValueError:
             raise ConfigError(f"{env_name} must be an integer, got {raw!r}") from None
+    if isinstance(current, float):
+        try:
+            return float(raw.strip())
+        except ValueError:
+            raise ConfigError(f"{env_name} must be a number, got {raw!r}") from None
     if isinstance(current, list):
         stripped = raw.strip()
         if not stripped:
@@ -222,6 +235,10 @@ def load_meeting_config(
         raise ConfigError(f"meeting.context_minutes must be >= 1, got {cfg.context_minutes}")
     if cfg.chunk_seconds < 1:
         raise ConfigError(f"meeting.chunk_seconds must be >= 1, got {cfg.chunk_seconds}")
+    if cfg.silence_rms < 0:
+        raise ConfigError(f"meeting.silence_rms must be >= 0, got {cfg.silence_rms}")
+    if not 1 <= cfg.ssh_remote_port <= 65535:
+        raise ConfigError(f"meeting.ssh_remote_port must be between 1 and 65535, got {cfg.ssh_remote_port}")
     if not cfg.notes_dir.strip():
         raise ConfigError("meeting.notes_dir cannot be empty")
     if not cfg.token_env.strip():

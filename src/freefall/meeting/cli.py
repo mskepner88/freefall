@@ -13,7 +13,7 @@ import httpx
 from ..audio.stt import LOCAL_VENDOR, probe_local
 from ..config import Config, ConfigError, split_spec
 from ..safety.meeting_lock import MeetingLock
-from .client import MeetingClient
+from .client import MeetingClient, SSHTunnel
 from .config import MeetingConfig, load_meeting_config
 from .egress import EgressRefused, guarded_client, is_literal_loopback, normalize_origin
 from .server import MeetingServer, validate_bind_host
@@ -31,6 +31,7 @@ def add_meeting_parser(subparsers) -> None:
     sv.add_argument("--stt", help="local speech-to-text spec (default whisper-local)")
     sv.add_argument("--llm-url", dest="llm_base_url", help="local OpenAI-compatible LLM base URL")
     sv.add_argument("--llm-model", help="model name for action extraction")
+    sv.add_argument("--reasoning-effort", help="reasoning_effort sent to local LLM (default: none)")
     sv.add_argument("--reviewer-model", help="optional small local safety reviewer model")
     sv.add_argument("--notes-dir", help="folder for meeting notes (default ~/FreefallMeetings)")
     sv.add_argument("--coding-cli", choices=["claude", "codex", "cursor-agent"], help="coding CLI for coding actions")
@@ -43,8 +44,12 @@ def add_meeting_parser(subparsers) -> None:
     cl = msub.add_parser("client", help="run the thin laptop audio client (MacBook)")
     cl.add_argument("--config", help="explicit user TOML config path")
     cl.add_argument("--server", help="brain URL over Tailscale, e.g. http://100.91.1.5:8790")
+    cl.add_argument("--ssh", dest="ssh_host", help="SSH host for automatic loopback tunnel, e.g. mskepner@100.91.1.5")
+    cl.add_argument("--ssh-remote-port", type=int, help="remote brain loopback port on --ssh host (default 8790)")
     cl.add_argument("--audio", help="audio source: mac | mic | blackhole | fake:<a.wav>[,<b.wav>]")
     cl.add_argument("--chunk-seconds", type=int, help="audio chunk size in seconds (default 10)")
+    cl.add_argument("--silence-rms", type=float, help="skip non-PTT chunks quieter than this RMS (0 = disable)")
+    cl.add_argument("--ptt", action="store_true", help="enable terminal Space/p push-to-talk toggle")
     cl.add_argument("--no-panel", action="store_true", help="do not open the live approval panel in the browser")
     cl.add_argument("--once", action="store_true", help="send all WAV chunks, wait until brain is idle, and exit")
     cl.set_defaults(func=cmd_meeting_client)
@@ -65,8 +70,11 @@ def add_meeting_parser(subparsers) -> None:
     st.add_argument("--stt", help="local speech-to-text spec (default whisper-local)")
     st.add_argument("--llm-url", dest="llm_base_url", help="local OpenAI-compatible LLM base URL")
     st.add_argument("--llm-model", help="model name for action extraction")
+    st.add_argument("--reasoning-effort", help="reasoning_effort sent to local LLM (default: none)")
     st.add_argument("--reviewer-model", help="optional small local safety reviewer model")
     st.add_argument("--notes-dir", help="folder for meeting notes")
+    st.add_argument("--silence-rms", type=float, help="skip non-PTT chunks quieter than this RMS (0 = disable)")
+    st.add_argument("--ptt", action="store_true", help="enable terminal Space/p push-to-talk toggle")
     st.add_argument("--no-panel", action="store_true", help="do not open the live approval panel in the browser")
     st.add_argument("--once", action="store_true", help="send all WAV chunks, wait until idle, and exit")
     st.set_defaults(func=cmd_meeting_start)
@@ -104,6 +112,7 @@ def cmd_meeting_serve(args) -> int:
             "stt",
             "llm_base_url",
             "llm_model",
+            "reasoning_effort",
             "reviewer_model",
             "notes_dir",
             "coding_cli",
@@ -137,12 +146,35 @@ def cmd_meeting_serve(args) -> int:
 
 
 def cmd_meeting_client(args) -> int:
-    overrides = _overrides_from_args(args, ("server", "audio", "chunk_seconds"))
+    overrides = _overrides_from_args(
+        args,
+        ("server", "ssh_host", "ssh_remote_port", "audio", "chunk_seconds", "silence_rms"),
+    )
     cfg = load_meeting_config(getattr(args, "config", None), overrides=overrides)
     try:
         token = cfg.resolve_token()
-        client = MeetingClient(cfg, token=token, open_panel=not getattr(args, "no_panel", False))
     except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
+
+    tunnel: SSHTunnel | None = None
+    try:
+        if cfg.ssh_host:
+            tunnel = SSHTunnel(cfg.ssh_host, remote_port=cfg.ssh_remote_port)
+            cfg.server = tunnel.start()
+            print(
+                f"[meeting] SSH tunnel active: {cfg.server} (remote {cfg.ssh_host}:127.0.0.1:{cfg.ssh_remote_port})",
+                flush=True,
+            )
+        client = MeetingClient(
+            cfg,
+            token=token,
+            open_panel=not getattr(args, "no_panel", False),
+            enable_terminal_ptt=bool(getattr(args, "ptt", False)),
+        )
+    except (ValueError, RuntimeError) as exc:
+        if tunnel is not None:
+            tunnel.close()
         print(f"error: {exc}", file=sys.stderr)
         return 2
 
@@ -152,6 +184,9 @@ def cmd_meeting_client(args) -> int:
     except KeyboardInterrupt:
         client.stop()
         return 0
+    finally:
+        if tunnel is not None:
+            tunnel.close()
 
 
 def _probe_http(url: str, *, allowed: list[str], headers: dict[str, str] | None = None) -> str:
@@ -228,7 +263,7 @@ def _token_ok(cfg: MeetingConfig) -> bool:
 def cmd_meeting_start(args) -> int:
     overrides = _overrides_from_args(
         args,
-        ("audio", "stt", "llm_base_url", "llm_model", "reviewer_model", "notes_dir"),
+        ("audio", "stt", "llm_base_url", "llm_model", "reasoning_effort", "reviewer_model", "notes_dir", "silence_rms"),
     )
     overrides["host"] = "127.0.0.1"
     overrides["port"] = getattr(args, "port", 0)
@@ -244,7 +279,12 @@ def cmd_meeting_start(args) -> int:
         server.start(background=True)
         try:
             cfg.server = server.base_url
-            client = MeetingClient(cfg, token=token, open_panel=not getattr(args, "no_panel", False))
+            client = MeetingClient(
+                cfg,
+                token=token,
+                open_panel=not getattr(args, "no_panel", False),
+                enable_terminal_ptt=bool(getattr(args, "ptt", False)),
+            )
             _install_stop_handlers(client.stop)
             return client.run(once=bool(getattr(args, "once", False)))
         except KeyboardInterrupt:

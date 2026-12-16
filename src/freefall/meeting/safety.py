@@ -221,6 +221,7 @@ class SafetyChecker:
         llm_key: str | None = None,
         coding_repo: str = "",
         event_bus: EventBus | None = None,
+        reasoning_effort: str = "none",
         reviewer_timeout_s: float = 15.0,
     ):
         self.llm_base_url = llm_base_url.rstrip("/")
@@ -228,13 +229,14 @@ class SafetyChecker:
         self.llm_key = llm_key
         self.coding_repo = coding_repo
         self.event_bus = event_bus
+        self.reasoning_effort = (reasoning_effort or "").strip()
         self.reviewer_timeout_s = float(reviewer_timeout_s)
 
     def _call_reviewer(self, kind: str, title: str, details: str) -> tuple[Verdict, str]:
         headers = {"content-type": "application/json"}
         if self.llm_key:
             headers["authorization"] = f"Bearer {self.llm_key}"
-        payload = {
+        payload: dict[str, object] = {
             "model": self.reviewer_model,
             "temperature": 0,
             "stream": False,
@@ -246,6 +248,8 @@ class SafetyChecker:
                 },
             ],
         }
+        if self.reasoning_effort:
+            payload["reasoning_effort"] = self.reasoning_effort
         try:
             with guarded_client([self.llm_base_url], timeout=self.reviewer_timeout_s) as client:
                 resp = client.post(f"{self.llm_base_url}/chat/completions", headers=headers, json=payload)

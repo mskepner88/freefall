@@ -32,11 +32,14 @@ from ..safety.meeting_lock import MeetingLock
 from .audio import Chunk
 from .config import MIN_TOKEN_LEN, MeetingConfig
 from .events import EventBus
-from .extract import ActionExtractor, classify_segment
+from .extract import ActionExtractor, classify_segment, is_probable_echo
 from .notes import MeetingNotes
 from .queue import ActionQueue
 from .safety import SafetyChecker
+from .summary import generate_meeting_summary, write_summary_file
 from .transcribe import Segment, Transcriber
+
+import httpx
 
 log = logging.getLogger(__name__)
 
@@ -207,6 +210,37 @@ _PANEL_HTML = """<!doctype html>
     padding: 10px;
     white-space: pre-wrap;
   }
+  .preview-box {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    max-height: 220px;
+    overflow-y: auto;
+    background: #0c0f13;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 8px 10px;
+    white-space: pre-wrap;
+    margin-top: 6px;
+  }
+  .edit-form {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+  }
+  .edit-form input, .edit-form textarea {
+    width: 100%;
+    background: #0c0f13;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 6px 8px;
+    font: inherit;
+    font-size: 13px;
+  }
+  .edit-form textarea { min-height: 64px; resize: vertical; }
   .empty { font-size: 13px; color: var(--muted); }
 </style>
 </head>
@@ -214,6 +248,7 @@ _PANEL_HTML = """<!doctype html>
 <header>
   <h1>Freefall Meeting Mode (Never Acts)</h1>
   <div class="status-bar">
+    <button onclick="generateSummary()">Recap</button>
     <span id="activity-text">idle</span>
     <span id="conn-pill" class="pill pill-accent">connecting</span>
   </div>
@@ -224,6 +259,13 @@ _PANEL_HTML = """<!doctype html>
     <div id="actions-list"><div class="empty">No actions yet.</div></div>
   </section>
   <section>
+    <div id="summary-section" style="display:none; flex-direction:column; gap:8px;">
+      <div class="card-head">
+        <h2>Meeting Recap</h2>
+        <button onclick="copySummary()">Copy Markdown</button>
+      </div>
+      <div id="summary-box" class="preview-box"></div>
+    </div>
     <h2>Live Transcript</h2>
     <div id="notes-box">Waiting for speech...</div>
     <h2>Safety Log</h2>
@@ -233,7 +275,10 @@ _PANEL_HTML = """<!doctype html>
 <script>
 const actionsMap = new Map();
 const safetyLog = [];
+const openPreviews = new Map();
+const openEdits = new Set();
 let notesLines = [];
+let latestSummary = "";
 
 function esc(s) {
   return String(s == null ? "" : s)
@@ -260,12 +305,27 @@ function renderActions() {
       ? `<span class="pill ${a.safety_verdict === 'allow' ? 'pill-ok' : (a.safety_verdict === 'refuse' ? 'pill-err' : 'pill-warn')}">safety: ${esc(a.safety_verdict)}</span>`
       : "";
     const err = a.error ? `<div class="card-meta">Note: ${esc(a.error)}</div>` : "";
-    const btns = waiting
-      ? `<div class="btn-row">
-           <button class="approve" onclick="act(${a.id}, 'approve')">Approve</button>
-           <button class="reject" onclick="act(${a.id}, 'reject')">Reject</button>
+    const hasPreview = Boolean(a.draft_path || a.log_path);
+    const previewText = openPreviews.get(a.id);
+    const previewHtml = previewText != null ? `<div class="preview-box">${esc(previewText)}</div>` : "";
+    const editing = waiting && openEdits.has(a.id);
+    const editHtml = editing
+      ? `<div class="edit-form">
+           <input id="edit-title-${a.id}" value="${esc(a.title)}" placeholder="Title">
+           ${a.kind === "email" ? `<input id="edit-to-${a.id}" value="${esc((a.to || []).join(', '))}" placeholder="To (comma-separated emails)">` : ""}
+           <textarea id="edit-details-${a.id}" placeholder="Details">${esc(a.details || "")}</textarea>
+           <div class="btn-row">
+             <button class="approve" onclick="saveEdit(${a.id}, '${esc(a.kind)}')">Save</button>
+             <button onclick="toggleEdit(${a.id})">Cancel</button>
+           </div>
          </div>`
       : "";
+    const btns = `<div class="btn-row">
+      ${waiting ? `<button class="approve" onclick="act(${a.id}, 'approve')">Approve</button>` : ""}
+      ${waiting ? `<button class="reject" onclick="act(${a.id}, 'reject')">Reject</button>` : ""}
+      ${waiting ? `<button onclick="toggleEdit(${a.id})">${editing ? "Close Edit" : "Edit"}</button>` : ""}
+      ${hasPreview ? `<button onclick="togglePreview(${a.id}, ${Boolean(a.draft_path)})">${previewText != null ? "Hide Preview" : (a.draft_path ? "Preview Draft" : "View Log")}</button>` : ""}
+    </div>`;
     return `<div class="card">
       <div class="card-head">
         <span class="card-title">#${a.id} ${esc(a.title)}</span>
@@ -278,6 +338,8 @@ function renderActions() {
       ${a.details ? `<div class="card-details">${esc(a.details)}</div>` : ""}
       ${err}
       ${btns}
+      ${editHtml}
+      ${previewHtml}
     </div>`;
   }).join("");
 }
@@ -306,11 +368,78 @@ function renderSafety() {
 }
 
 async function act(id, op) {
+  openEdits.delete(id);
   await fetch(`/actions/${id}/${op}`, {
     method: "POST",
     headers: { "X-Freefall-Panel": "1" },
     credentials: "same-origin"
   });
+}
+
+function toggleEdit(id) {
+  if (openEdits.has(id)) openEdits.delete(id);
+  else openEdits.add(id);
+  renderActions();
+}
+
+async function saveEdit(id, kind) {
+  const titleEl = document.getElementById(`edit-title-${id}`);
+  const detailsEl = document.getElementById(`edit-details-${id}`);
+  const body = { title: titleEl ? titleEl.value : "", details: detailsEl ? detailsEl.value : "" };
+  if (kind === "email") {
+    const toEl = document.getElementById(`edit-to-${id}`);
+    body.to = toEl ? toEl.value.split(",").map(s => s.trim()).filter(Boolean) : [];
+  }
+  const res = await fetch(`/actions/${id}/edit`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-Freefall-Panel": "1" },
+    credentials: "same-origin",
+    body: JSON.stringify(body)
+  });
+  if (res.ok) {
+    openEdits.delete(id);
+    openPreviews.delete(id);
+    const data = await res.json();
+    if (data.action) actionsMap.set(id, data.action);
+    renderActions();
+  }
+}
+
+async function togglePreview(id, hasDraft) {
+  if (openPreviews.has(id)) {
+    openPreviews.delete(id);
+    renderActions();
+    return;
+  }
+  const url = hasDraft ? `/actions/${id}/draft` : `/actions/${id}/log`;
+  const res = await fetch(url, { credentials: "same-origin" });
+  openPreviews.set(id, res.ok ? await res.text() : `Preview unavailable (HTTP ${res.status})`);
+  renderActions();
+}
+
+async function generateSummary() {
+  const sec = document.getElementById("summary-section");
+  const box = document.getElementById("summary-box");
+  sec.style.display = "flex";
+  box.textContent = "Generating recap...";
+  const res = await fetch("/summary", {
+    method: "POST",
+    headers: { "X-Freefall-Panel": "1" },
+    credentials: "same-origin"
+  });
+  if (res.ok) {
+    const data = await res.json();
+    latestSummary = data.summary || "";
+    box.textContent = latestSummary || "(empty recap)";
+  } else {
+    box.textContent = `Recap failed (HTTP ${res.status})`;
+  }
+}
+
+async function copySummary() {
+  if (latestSummary && navigator.clipboard) {
+    await navigator.clipboard.writeText(latestSummary);
+  }
 }
 
 async function bootstrap() {
@@ -384,12 +513,14 @@ class MeetingBrain:
             llm_key=config.resolve_llm_key(),
             coding_repo=config.coding_repo,
             event_bus=self.event_bus,
+            reasoning_effort=config.reasoning_effort,
         )
         self.extractor = extractor or ActionExtractor(
             llm_base_url=config.llm_base_url,
             llm_model=config.llm_model,
             llm_key=config.resolve_llm_key(),
             wake_word=config.wake_word,
+            reasoning_effort=config.reasoning_effort,
         )
         self.queue = ActionQueue(
             self.notes.session_dir,
@@ -423,8 +554,33 @@ class MeetingBrain:
         if self._started:
             return
         self._started = True
+        self.transcriber.preload()
         self._audio_thread.start()
         self._extract_thread.start()
+
+    def generate_summary(self, *, timeout: float | httpx.Timeout = 30.0) -> str:
+        """Generate and persist `summary.md` in the session directory."""
+        self.event_bus.publish("activity", {"state": "summarizing", "detail": "generating meeting recap"})
+        try:
+            content = generate_meeting_summary(
+                self.notes.tail(200),
+                self.queue.list_actions(newest_first=False),
+                llm_base_url=self.config.llm_base_url,
+                llm_model=self.config.llm_model,
+                llm_key=self.config.resolve_llm_key(),
+                reasoning_effort=self.config.reasoning_effort,
+                timeout_s=timeout,
+            )
+            write_summary_file(self.notes.session_dir, content)
+            return content
+        finally:
+            self.event_bus.publish("activity", {"state": "idle", "detail": ""})
+
+    def read_summary(self) -> str:
+        path = self.notes.session_dir / "summary.md"
+        if path.is_file():
+            return path.read_text(encoding="utf-8")
+        return ""
 
     def stop_workers(self) -> None:
         self._stop_event.set()
@@ -434,6 +590,11 @@ class MeetingBrain:
             self._extract_thread.join(timeout=5.0)
         self.queue.shutdown(wait=True)
         self.notes.close()
+        if self.notes.segment_count() > 0 and not (self.notes.session_dir / "summary.md").is_file():
+            try:
+                self.generate_summary(timeout=httpx.Timeout(10.0, connect=1.0))
+            except Exception as exc:
+                log.warning("end-of-meeting recap failed: %s", exc)
         self.event_bus.close()
 
     def enqueue_audio(self, chunk: Chunk) -> None:
@@ -464,6 +625,7 @@ class MeetingBrain:
 
     def process_segment(self, segment: Segment) -> list[Any]:
         """Record a transcribed segment, enforce owner-only commands, and return any newly queued actions."""
+        recent_before = self.notes.recent_segments(1.0)
         line = self.notes.append_segment(segment)
         if not line:
             return []
@@ -477,6 +639,21 @@ class MeetingBrain:
                 "line": line,
             },
         )
+        if is_probable_echo(segment, recent_before):
+            self.event_bus.publish(
+                "safety",
+                {
+                    "action_id": None,
+                    "kind": "echo",
+                    "title": segment.text[:80],
+                    "verdict": "refuse",
+                    "reason": "ignored probable speaker echo from Room audio",
+                    "stage": "echo",
+                    "rule_verdict": "refuse",
+                    "reviewer_verdict": None,
+                },
+            )
+            return []
         match = classify_segment(segment, wake_word=self.config.wake_word)
         if match.directive == "approve":
             waiting = self.queue.newest_waiting()
@@ -601,10 +778,14 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        if int(status) >= 400:
+            self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        if int(status) >= 400:
+            self.send_header("Connection", "close")
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -708,6 +889,10 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"lines": self.server.brain.notes.tail(200)})
             return
 
+        if path == "/summary":
+            self._send_json(HTTPStatus.OK, {"summary": self.server.brain.read_summary()})
+            return
+
         if path == "/events":
             self._handle_sse(qs)
             return
@@ -725,6 +910,19 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
                 return
             ctype = "message/rfc822" if draft_file.suffix == ".eml" else "text/markdown; charset=utf-8"
             self._send_bytes(HTTPStatus.OK, draft_file.read_bytes(), ctype)
+            return
+
+        if route is not None and route[1] == "log":
+            action_id, _ = route
+            item = self.server.brain.queue.get(action_id)
+            if item is None or not item.log_path:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "log not found"})
+                return
+            log_file = Path(item.log_path)
+            if not log_file.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "log file missing"})
+                return
+            self._send_bytes(HTTPStatus.OK, log_file.read_bytes(), "text/plain; charset=utf-8")
             return
 
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
@@ -785,6 +983,11 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.OK, {"ok": ok, **self.server.brain.health_payload()})
             return
 
+        if path == "/summary":
+            text = self.server.brain.generate_summary()
+            self._send_json(HTTPStatus.OK, {"summary": text})
+            return
+
         route = self._parse_action_route(path)
         if route is not None:
             action_id, op = route
@@ -795,6 +998,35 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
                     item = self.server.brain.queue.reject(action_id)
                 elif op == "done":
                     item = self.server.brain.queue.mark_done(action_id)
+                elif op == "edit":
+                    raw_len = int(self.headers.get("Content-Length") or 0)
+                    if raw_len <= 0 or raw_len > 65536:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid edit body size"})
+                        return
+                    try:
+                        payload = json.loads(self.rfile.read(raw_len).decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid JSON body"})
+                        return
+                    if not isinstance(payload, dict):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "edit body must be a JSON object"})
+                        return
+                    title = payload.get("title")
+                    details = payload.get("details")
+                    to_val = payload.get("to")
+                    if title is not None and not isinstance(title, str):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "title must be a string"})
+                        return
+                    if details is not None and not isinstance(details, str):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "details must be a string"})
+                        return
+                    if to_val is not None and (
+                        not isinstance(to_val, list) or not all(isinstance(x, str) for x in to_val)
+                    ):
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "to must be a list of strings"})
+                        return
+                    item = self.server.brain.queue.edit(action_id, title=title, details=details, to=to_val)
+                    self.server.brain.extractor.remember_title(item.title)
                 else:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown action operation"})
                     return
