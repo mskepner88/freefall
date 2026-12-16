@@ -218,11 +218,39 @@ def test_session_rollover_end_and_history_endpoints(tmp_path: Path):
             notes2 = httpx.get(f"{srv.base_url}/notes", headers=headers).json()["lines"]
             assert any("Linda: Roadmap review" in ln for ln in notes2)
 
-            # GET /sessions returns both sessions
+            # GET /sessions returns both sessions with preview and line_count
             sessions = httpx.get(f"{srv.base_url}/sessions", headers=headers).json()["sessions"]
-            ids = [s["id"] for s in sessions]
-            assert session1 in ids
-            assert session2 in ids
+            by_id = {s["id"]: s for s in sessions}
+            assert session1 in by_id
+            assert session2 in by_id
+            assert by_id[session1]["line_count"] >= 1
+            assert "Q3 roadmap" in by_id[session1]["preview"]
+
+            # Merging another voice into existing Linda works and updates enrolled list
+            brain.enqueue_audio(Chunk(source="room", t_start=2.0, pcm16_mono_16k=b"B" * 32000))
+            assert httpx.post(f"{srv.base_url}/flush", headers=headers).status_code == 200
+            merge_resp = httpx.post(
+                f"{srv.base_url}/speakers/rename",
+                headers=headers,
+                json={"from": "Speaker 1", "to": "Linda"},
+            )
+            assert merge_resp.status_code == 200
+            assert any(e["name"] == "Linda" for e in merge_resp.json()["enrolled"])
+
+            # Forgetting Linda removes her from enrolled and returns updated state
+            forget_resp = httpx.post(
+                f"{srv.base_url}/speakers/forget",
+                headers=headers,
+                json={"name": "Linda"},
+            )
+            assert forget_resp.status_code == 200
+            assert forget_resp.json()["removed"] is True
+            assert forget_resp.json()["enrolled"] == []
+
+            # view=voices redirects cleanly to /panel#voices
+            voices_redir = httpx.get(f"{srv.base_url}/panel?token={VALID_TOKEN}&view=voices", follow_redirects=False)
+            assert voices_redir.status_code == 302
+            assert voices_redir.headers["location"] == "/panel#voices"
 
             # GET /sessions/<id> returns notes + summary
             detail1 = httpx.get(f"{srv.base_url}/sessions/{session1}", headers=headers)

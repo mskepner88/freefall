@@ -14,16 +14,19 @@ final class PanelWindowController: NSObject {
         if window == nil {
             let cfg = WKWebViewConfiguration()
             cfg.websiteDataStore = .nonPersistent()
-            let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 960, height: 640), configuration: cfg)
+            let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 1080, height: 720), configuration: cfg)
+            wv.setValue(false, forKey: "drawsBackground")
             self.webView = wv
 
             let win = NSWindow(
-                contentRect: NSRect(x: 0, y: 0, width: 980, height: 660),
+                contentRect: NSRect(x: 0, y: 0, width: 1080, height: 720),
                 styleMask: [.titled, .closable, .resizable, .miniaturizable],
                 backing: .buffered,
                 defer: false
             )
-            win.title = "Freefall Meeting — Live Panel"
+            win.minSize = NSSize(width: 780, height: 520)
+            win.title = "Freefall Meeting"
+            win.backgroundColor = NSColor(calibratedRed: 0.063, green: 0.071, blue: 0.090, alpha: 1.0)
             win.isReleasedWhenClosed = false
             win.contentView = wv
             win.center()

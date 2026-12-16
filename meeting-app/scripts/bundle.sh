@@ -25,10 +25,19 @@ if [ -f "Resources/AppIcon.icns" ]; then
 fi
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
+if [ -z "$SIGN_ID" ] && [ "${FREEFALL_ADHOC:-0}" != "1" ]; then
+  # Auto-pick a local Developer ID or Apple Development identity so macOS
+  # TCC grants (Screen Recording, Microphone) persist across rebuilds.
+  SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+    | awk -F'"' '/Developer ID Application:|Apple Development:/ { print $2; exit }')"
+fi
+
 if [ -n "$SIGN_ID" ]; then
-  codesign --force --options runtime --timestamp --entitlements "Resources/FreefallMeeting.entitlements" --sign "$SIGN_ID" "$APP"
+  echo "==> signing with identity: $SIGN_ID"
+  codesign --force --entitlements "Resources/FreefallMeeting.entitlements" --sign "$SIGN_ID" "$APP"
 else
-  codesign --force --options runtime --entitlements "Resources/FreefallMeeting.entitlements" --sign - "$APP"
+  echo "==> signing ad-hoc (no local Apple Development / Developer ID identity found)"
+  codesign --force --entitlements "Resources/FreefallMeeting.entitlements" --sign - "$APP"
 fi
 
 codesign --verify --strict "$APP"

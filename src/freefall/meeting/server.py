@@ -37,6 +37,7 @@ from .config import MIN_TOKEN_LEN, MeetingConfig
 from .events import EventBus
 from .extract import ActionExtractor, classify_segment, is_probable_echo
 from .notes import MeetingNotes, format_timestamp
+from .panel_html import PANEL_HTML as _PANEL_HTML
 from .queue import ActionQueue
 from .safety import SafetyChecker
 from .speakers import SpeakerRegistry
@@ -84,702 +85,6 @@ def validate_token(token: str) -> str:
     if not isinstance(token, str) or len(token) < MIN_TOKEN_LEN or not token.strip():
         raise ValueError(f"meeting server token must be at least {MIN_TOKEN_LEN} characters")
     return token
-
-
-_PANEL_HTML = """<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Freefall Meeting Mode</title>
-<style>
-  :root {
-    --bg: #0f1216;
-    --surface: #171c22;
-    --surface-2: #1e252d;
-    --border: #2a333e;
-    --text: #e7edf4;
-    --muted: #8f9ead;
-    --accent: #4c9aff;
-    --ok: #2ecc71;
-    --warn: #f1c40f;
-    --err: #e74c3c;
-  }
-  * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg);
-    color: var(--text);
-    line-height: 1.45;
-  }
-  header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 12px 18px;
-    background: var(--surface);
-    border-bottom: 1px solid var(--border);
-    position: sticky;
-    top: 0;
-    z-index: 10;
-  }
-  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
-  .status-bar { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
-  .pill {
-    display: inline-block;
-    padding: 2px 9px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    text-transform: uppercase;
-    letter-spacing: 0.03em;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text);
-  }
-  .pill-ok { color: var(--ok); border-color: rgba(46, 204, 113, 0.35); }
-  .pill-warn { color: var(--warn); border-color: rgba(241, 196, 15, 0.35); }
-  .pill-err { color: var(--err); border-color: rgba(231, 76, 60, 0.35); }
-  .pill-accent { color: var(--accent); border-color: rgba(76, 154, 255, 0.35); }
-  main {
-    display: grid;
-    grid-template-columns: 1.15fr 0.85fr;
-    gap: 16px;
-    padding: 16px 18px;
-    max-width: 1280px;
-    margin: 0 auto;
-  }
-  @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
-  section {
-    background: var(--surface);
-    border: 1px solid var(--border);
-    border-radius: 10px;
-    padding: 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 10px;
-  }
-  h2 {
-    margin: 0;
-    font-size: 13px;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-    color: var(--muted);
-  }
-  .card {
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px 12px;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-  }
-  .card-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    flex-wrap: wrap;
-  }
-  .card-title { font-weight: 600; font-size: 14px; }
-  .card-meta { font-size: 12px; color: var(--muted); }
-  .card-details { font-size: 13px; color: #cfd8e3; white-space: pre-wrap; }
-  .btn-row { display: flex; gap: 8px; margin-top: 4px; }
-  button {
-    cursor: pointer;
-    border-radius: 6px;
-    padding: 5px 12px;
-    font-size: 12px;
-    font-weight: 600;
-    border: 1px solid var(--border);
-    background: var(--surface);
-    color: var(--text);
-  }
-  button.approve { background: rgba(46, 204, 113, 0.16); border-color: rgba(46, 204, 113, 0.45); color: #8af2b3; }
-  button.reject { background: rgba(231, 76, 60, 0.14); border-color: rgba(231, 76, 60, 0.45); color: #f6a59c; }
-  button:hover { filter: brightness(1.12); }
-  #notes-box {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
-    max-height: 440px;
-    overflow-y: auto;
-    background: #0c0f13;
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 10px;
-    white-space: pre-wrap;
-  }
-  .preview-box {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
-    max-height: 220px;
-    overflow-y: auto;
-    background: #0c0f13;
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 8px 10px;
-    white-space: pre-wrap;
-    margin-top: 6px;
-  }
-  .edit-form {
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    margin-top: 6px;
-    padding-top: 8px;
-    border-top: 1px solid var(--border);
-  }
-  .edit-form input, .edit-form textarea {
-    width: 100%;
-    background: #0c0f13;
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 6px 8px;
-    font: inherit;
-    font-size: 13px;
-  }
-  .edit-form textarea { min-height: 64px; resize: vertical; }
-  #live-partial {
-    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-    font-size: 12px;
-    color: var(--accent);
-    background: rgba(76, 154, 255, 0.08);
-    border: 1px solid rgba(76, 154, 255, 0.28);
-    border-radius: 6px;
-    padding: 6px 10px;
-    display: none;
-    white-space: pre-wrap;
-  }
-  #toast {
-    font-size: 12px;
-    color: var(--text);
-    background: var(--surface-2);
-    border: 1px solid var(--border);
-    border-radius: 8px;
-    padding: 8px 12px;
-    display: none;
-  }
-  .speaker-bar {
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    gap: 6px;
-  }
-  .speaker-pill {
-    cursor: pointer;
-    padding: 3px 10px;
-    border-radius: 999px;
-    font-size: 11px;
-    font-weight: 600;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    color: var(--text);
-  }
-  .speaker-pill.named { border-color: rgba(46, 204, 113, 0.45); color: #8af2b3; }
-  .speaker-pill.anon { border-color: rgba(76, 154, 255, 0.45); color: var(--accent); }
-  .rename-row {
-    display: none;
-    align-items: center;
-    gap: 6px;
-    flex-wrap: wrap;
-  }
-  .rename-row input {
-    background: #0c0f13;
-    color: var(--text);
-    border: 1px solid var(--border);
-    border-radius: 6px;
-    padding: 4px 8px;
-    font-size: 12px;
-  }
-  .session-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    padding: 7px 10px;
-    border-radius: 7px;
-    border: 1px solid var(--border);
-    background: var(--surface-2);
-    cursor: pointer;
-    font-size: 12px;
-  }
-  .session-row:hover { filter: brightness(1.1); }
-  .empty { font-size: 13px; color: var(--muted); }
-</style>
-</head>
-<body>
-<header>
-  <h1>Freefall Meeting Mode (Never Acts)</h1>
-  <div class="status-bar">
-    <button onclick="toggleHistory()">Past Meetings</button>
-    <button onclick="generateSummary()">Recap</button>
-    <span id="activity-text">idle</span>
-    <span id="conn-pill" class="pill pill-accent">connecting</span>
-  </div>
-</header>
-<main>
-  <section>
-    <h2>Actions &amp; Approvals</h2>
-    <div id="toast"></div>
-    <div id="actions-list"><div class="empty">No actions yet.</div></div>
-  </section>
-  <section>
-    <div id="history-section" style="display:none; flex-direction:column; gap:8px;">
-      <div class="card-head">
-        <h2>Past Meetings</h2>
-        <button onclick="toggleHistory()">Close</button>
-      </div>
-      <div id="history-list" style="display:flex; flex-direction:column; gap:6px; max-height:180px; overflow-y:auto;"></div>
-      <div id="history-detail" style="display:none; flex-direction:column; gap:6px;">
-        <div class="card-head">
-          <span id="history-detail-title" class="card-meta"></span>
-          <div class="btn-row" style="margin:0">
-            <button onclick="copyHistoryField('summary')">Copy Recap</button>
-            <button onclick="copyHistoryField('notes')">Copy Notes</button>
-          </div>
-        </div>
-        <div id="history-detail-box" class="preview-box"></div>
-      </div>
-    </div>
-    <div id="summary-section" style="display:none; flex-direction:column; gap:8px;">
-      <div class="card-head">
-        <h2>Meeting Recap</h2>
-        <button onclick="copySummary()">Copy Markdown</button>
-      </div>
-      <div id="summary-box" class="preview-box"></div>
-    </div>
-    <div class="card-head">
-      <h2>Live Transcript</h2>
-      <span id="session-label" class="card-meta"></span>
-    </div>
-    <div id="speakers-bar" class="speaker-bar" style="display:none"></div>
-    <div id="rename-row" class="rename-row">
-      <span id="rename-prompt" class="card-meta"></span>
-      <input id="rename-input" placeholder="e.g. Linda or Chuck" onkeydown="if(event.key==='Enter')submitRename()">
-      <button class="approve" onclick="submitRename()">Save Voice</button>
-      <button onclick="cancelRename()">Cancel</button>
-    </div>
-    <div id="notes-box">Waiting for speech...</div>
-    <div id="live-partial"></div>
-    <h2>Safety Log</h2>
-    <div id="safety-list"><div class="empty">No safety checks yet.</div></div>
-  </section>
-</main>
-<script>
-const actionsMap = new Map();
-const safetyLog = [];
-const openPreviews = new Map();
-const openEdits = new Set();
-const partials = { me: "", room: "" };
-let notesLines = [];
-let latestSummary = "";
-let sessionSpeakers = [];
-let renameTarget = null;
-let selectedHistory = null;
-let toastTimer = null;
-
-function showToast(msg) {
-  const el = document.getElementById("toast");
-  if (!el) return;
-  el.textContent = msg;
-  el.style.display = "block";
-  if (toastTimer) clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { el.style.display = "none"; }, 4500);
-}
-
-function linkifyOutput(text) {
-  const safe = esc(text);
-  return safe.replace(/(https?:\\/\\/[^\\s<]+)/g, '<a href="$1" target="_blank" rel="noopener" style="color:var(--accent)">$1</a>');
-}
-
-function renderPartial() {
-  const el = document.getElementById("live-partial");
-  const lines = [];
-  if (partials.me) lines.push(partials.me);
-  if (partials.room) lines.push(partials.room);
-  if (!lines.length) {
-    el.style.display = "none";
-    el.textContent = "";
-  } else {
-    el.style.display = "block";
-    el.textContent = lines.join("\\n");
-  }
-}
-
-function esc(s) {
-  return String(s == null ? "" : s)
-    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
-}
-
-function stateClass(st) {
-  if (st === "done" || st === "approved") return "pill-ok";
-  if (st === "failed" || st === "rejected") return "pill-err";
-  if (st === "running") return "pill-accent";
-  return "pill-warn";
-}
-
-function renderActions() {
-  const el = document.getElementById("actions-list");
-  const items = Array.from(actionsMap.values()).sort((a, b) => b.id - a.id);
-  if (!items.length) {
-    el.innerHTML = '<div class="empty">No actions yet.</div>';
-    return;
-  }
-  el.innerHTML = items.map(a => {
-    const waiting = a.state === "proposed" || a.state === "draft_ready";
-    const safety = a.safety_verdict
-      ? `<span class="pill ${a.safety_verdict === 'allow' ? 'pill-ok' : (a.safety_verdict === 'refuse' ? 'pill-err' : 'pill-warn')}">safety: ${esc(a.safety_verdict)}</span>`
-      : "";
-    const err = a.error ? `<div class="card-meta">Note: ${esc(a.error)}</div>` : "";
-    const out = a.output ? `<div class="card-meta" style="color:var(--ok)">${linkifyOutput(a.output)}</div>` : "";
-    const hasPreview = Boolean(a.draft_path || a.log_path);
-    const previewText = openPreviews.get(a.id);
-    const previewHtml = previewText != null ? `<div class="preview-box">${esc(previewText)}</div>` : "";
-    const editing = waiting && openEdits.has(a.id);
-    const editHtml = editing
-      ? `<div class="edit-form">
-           <input id="edit-title-${a.id}" value="${esc(a.title)}" placeholder="Title">
-           ${a.kind === "email" ? `<input id="edit-to-${a.id}" value="${esc((a.to || []).join(', '))}" placeholder="To (comma-separated emails)">` : ""}
-           <textarea id="edit-details-${a.id}" placeholder="Details">${esc(a.details || "")}</textarea>
-           <div class="btn-row">
-             <button class="approve" onclick="saveEdit(${a.id}, '${esc(a.kind)}')">Save</button>
-             <button onclick="toggleEdit(${a.id})">Cancel</button>
-           </div>
-         </div>`
-      : "";
-    const btns = `<div class="btn-row">
-      ${waiting ? `<button class="approve" onclick="act(${a.id}, 'approve')">Approve</button>` : ""}
-      ${waiting ? `<button class="reject" onclick="act(${a.id}, 'reject')">Reject</button>` : ""}
-      ${waiting ? `<button onclick="toggleEdit(${a.id})">${editing ? "Close Edit" : "Edit"}</button>` : ""}
-      ${hasPreview ? `<button onclick="togglePreview(${a.id}, ${Boolean(a.draft_path)})">${previewText != null ? "Hide Preview" : (a.draft_path ? "Preview Draft" : "View Log")}</button>` : ""}
-      ${a.draft_path ? `<button onclick="copyDraft(${a.id})">Copy Draft</button>` : ""}
-    </div>`;
-    return `<div class="card">
-      <div class="card-head">
-        <span class="card-title">#${a.id} ${esc(a.title)}</span>
-        <div>
-          <span class="pill">${esc(a.kind)}</span>
-          <span class="pill ${stateClass(a.state)}">${esc(a.state)}</span>
-          ${safety}
-        </div>
-      </div>
-      ${a.details ? `<div class="card-details">${esc(a.details)}</div>` : ""}
-      ${out}
-      ${err}
-      ${btns}
-      ${editHtml}
-      ${previewHtml}
-    </div>`;
-  }).join("");
-}
-
-function renderNotes() {
-  const box = document.getElementById("notes-box");
-  box.textContent = notesLines.length ? notesLines.slice(-200).join("\\n") : "Waiting for speech...";
-  box.scrollTop = box.scrollHeight;
-}
-
-function renderSafety() {
-  const el = document.getElementById("safety-list");
-  if (!safetyLog.length) {
-    el.innerHTML = '<div class="empty">No safety checks yet.</div>';
-    return;
-  }
-  el.innerHTML = safetyLog.slice(-10).reverse().map(ev =>
-    `<div class="card">
-       <div class="card-head">
-         <span class="card-meta">#${esc(ev.action_id)} ${esc(ev.title)}</span>
-         <span class="pill ${ev.verdict === 'allow' ? 'pill-ok' : (ev.verdict === 'refuse' ? 'pill-err' : 'pill-warn')}">${esc(ev.verdict)}</span>
-       </div>
-       <div class="card-meta">${esc(ev.reason)}</div>
-     </div>`
-  ).join("");
-}
-
-async function act(id, op) {
-  openEdits.delete(id);
-  const res = await fetch(`/actions/${id}/${op}`, {
-    method: "POST",
-    headers: { "X-Freefall-Panel": "1" },
-    credentials: "same-origin"
-  });
-  if (res.ok) {
-    const data = await res.json();
-    if (data.action) {
-      actionsMap.set(id, data.action);
-      renderActions();
-    }
-    if (data.note) showToast(data.note);
-  } else {
-    const err = await res.json().catch(() => ({}));
-    showToast(err.error || `Action failed (HTTP ${res.status})`);
-  }
-}
-
-async function copyDraft(id) {
-  const res = await fetch(`/actions/${id}/draft`, { credentials: "same-origin" });
-  if (res.ok && navigator.clipboard) {
-    await navigator.clipboard.writeText(await res.text());
-    showToast(`Copied draft #${id} to clipboard.`);
-  }
-}
-
-function toggleEdit(id) {
-  if (openEdits.has(id)) openEdits.delete(id);
-  else openEdits.add(id);
-  renderActions();
-}
-
-async function saveEdit(id, kind) {
-  const titleEl = document.getElementById(`edit-title-${id}`);
-  const detailsEl = document.getElementById(`edit-details-${id}`);
-  const body = { title: titleEl ? titleEl.value : "", details: detailsEl ? detailsEl.value : "" };
-  if (kind === "email") {
-    const toEl = document.getElementById(`edit-to-${id}`);
-    body.to = toEl ? toEl.value.split(",").map(s => s.trim()).filter(Boolean) : [];
-  }
-  const res = await fetch(`/actions/${id}/edit`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Freefall-Panel": "1" },
-    credentials: "same-origin",
-    body: JSON.stringify(body)
-  });
-  if (res.ok) {
-    openEdits.delete(id);
-    openPreviews.delete(id);
-    const data = await res.json();
-    if (data.action) actionsMap.set(id, data.action);
-    renderActions();
-  }
-}
-
-async function togglePreview(id, hasDraft) {
-  if (openPreviews.has(id)) {
-    openPreviews.delete(id);
-    renderActions();
-    return;
-  }
-  const url = hasDraft ? `/actions/${id}/draft` : `/actions/${id}/log`;
-  const res = await fetch(url, { credentials: "same-origin" });
-  openPreviews.set(id, res.ok ? await res.text() : `Preview unavailable (HTTP ${res.status})`);
-  renderActions();
-}
-
-async function generateSummary() {
-  const sec = document.getElementById("summary-section");
-  const box = document.getElementById("summary-box");
-  sec.style.display = "flex";
-  box.textContent = "Generating recap...";
-  const res = await fetch("/summary", {
-    method: "POST",
-    headers: { "X-Freefall-Panel": "1" },
-    credentials: "same-origin"
-  });
-  if (res.ok) {
-    const data = await res.json();
-    latestSummary = data.summary || "";
-    box.textContent = latestSummary || "(empty recap)";
-  } else {
-    box.textContent = `Recap failed (HTTP ${res.status})`;
-  }
-}
-
-async function copySummary() {
-  if (latestSummary && navigator.clipboard) {
-    await navigator.clipboard.writeText(latestSummary);
-    showToast("Meeting recap copied to clipboard.");
-  }
-}
-
-function renderSpeakers() {
-  const bar = document.getElementById("speakers-bar");
-  if (!sessionSpeakers.length) {
-    bar.style.display = "none";
-    return;
-  }
-  bar.style.display = "flex";
-  bar.innerHTML = '<span class="card-meta">Voices (click to name):</span>' + sessionSpeakers.map(sp => {
-    const cls = sp.enrolled ? "named" : "anon";
-    return `<button class="speaker-pill ${cls}" onclick="startRename('${esc(sp.name)}')">${esc(sp.name)}</button>`;
-  }).join("");
-}
-
-function startRename(label) {
-  renameTarget = label;
-  document.getElementById("rename-prompt").textContent = `Name "${label}":`;
-  const inp = document.getElementById("rename-input");
-  inp.value = label.startsWith("Speaker ") ? "" : label;
-  document.getElementById("rename-row").style.display = "flex";
-  inp.focus();
-}
-
-function cancelRename() {
-  renameTarget = null;
-  document.getElementById("rename-row").style.display = "none";
-}
-
-async function submitRename() {
-  if (!renameTarget) return;
-  const newName = (document.getElementById("rename-input").value || "").trim();
-  if (!newName) return;
-  const res = await fetch("/speakers/rename", {
-    method: "POST",
-    headers: { "Content-Type": "application/json", "X-Freefall-Panel": "1" },
-    credentials: "same-origin",
-    body: JSON.stringify({ from: renameTarget, to: newName })
-  });
-  if (res.ok) {
-    showToast(`Saved voiceprint "${newName}" and updated transcript.`);
-    cancelRename();
-    await bootstrap();
-  } else {
-    const err = await res.json().catch(() => ({}));
-    showToast(err.error || "Could not rename speaker.");
-  }
-}
-
-async function toggleHistory() {
-  const sec = document.getElementById("history-section");
-  if (sec.style.display === "flex") {
-    sec.style.display = "none";
-    return;
-  }
-  sec.style.display = "flex";
-  const listEl = document.getElementById("history-list");
-  listEl.innerHTML = '<div class="empty">Loading past meetings...</div>';
-  const res = await fetch("/sessions", { credentials: "same-origin" });
-  if (!res.ok) {
-    listEl.innerHTML = '<div class="empty">Could not load sessions.</div>';
-    return;
-  }
-  const data = await res.json();
-  const sessions = data.sessions || [];
-  if (!sessions.length) {
-    listEl.innerHTML = '<div class="empty">No recorded meetings yet.</div>';
-    return;
-  }
-  listEl.innerHTML = sessions.map(s => {
-    const badge = s.current ? '<span class="pill pill-ok">current</span>' : (s.has_summary ? '<span class="pill pill-accent">recap</span>' : '');
-    return `<div class="session-row" onclick="loadHistorySession('${esc(s.id)}')">
-      <span>${esc(s.id)}</span>
-      <span>${badge} <span class="card-meta">${s.action_count} actions</span></span>
-    </div>`;
-  }).join("");
-}
-
-async function loadHistorySession(id) {
-  const res = await fetch(`/sessions/${encodeURIComponent(id)}`, { credentials: "same-origin" });
-  if (!res.ok) return;
-  selectedHistory = await res.json();
-  document.getElementById("history-detail").style.display = "flex";
-  document.getElementById("history-detail-title").textContent = `Session ${id}`;
-  const combined = (selectedHistory.summary ? selectedHistory.summary + "\\n---\\n\\n" : "") + (selectedHistory.notes || "(no notes)");
-  document.getElementById("history-detail-box").textContent = combined;
-}
-
-async function copyHistoryField(field) {
-  if (!selectedHistory || !navigator.clipboard) return;
-  const text = selectedHistory[field] || "";
-  if (text) {
-    await navigator.clipboard.writeText(text);
-    showToast(`Copied ${field} for ${selectedHistory.id}.`);
-  }
-}
-
-async function bootstrap() {
-  const [aRes, nRes, spRes, hRes] = await Promise.all([
-    fetch("/actions", { credentials: "same-origin" }),
-    fetch("/notes", { credentials: "same-origin" }),
-    fetch("/speakers", { credentials: "same-origin" }),
-    fetch("/health", { credentials: "same-origin" })
-  ]);
-  if (aRes.ok) {
-    actionsMap.clear();
-    const data = await aRes.json();
-    for (const a of (data.actions || [])) actionsMap.set(a.id, a);
-    renderActions();
-  }
-  if (nRes.ok) {
-    const data = await nRes.json();
-    notesLines = data.lines || [];
-    renderNotes();
-  }
-  if (spRes.ok) {
-    const data = await spRes.json();
-    sessionSpeakers = data.session || [];
-    renderSpeakers();
-  }
-  if (hRes.ok) {
-    const data = await hRes.json();
-    const lbl = document.getElementById("session-label");
-    if (lbl && data.session) lbl.textContent = data.session;
-  }
-}
-
-function connectEvents() {
-  const pill = document.getElementById("conn-pill");
-  const es = new EventSource("/events");
-  es.onopen = () => { pill.textContent = "live"; pill.className = "pill pill-ok"; };
-  es.onerror = () => { pill.textContent = "reconnecting"; pill.className = "pill pill-warn"; };
-  es.addEventListener("partial", e => {
-    const d = JSON.parse(e.data);
-    if (d.source === "me" || d.source === "room") {
-      partials[d.source] = d.line || "";
-      renderPartial();
-    }
-  });
-  es.addEventListener("segment", e => {
-    const d = JSON.parse(e.data);
-    if (d.source === "me" || d.source === "room") {
-      partials[d.source] = "";
-      renderPartial();
-    }
-    if (d.line) { notesLines.push(d.line); renderNotes(); }
-    if (d.speaker) {
-      fetch("/speakers", { credentials: "same-origin" })
-        .then(r => r.ok ? r.json() : null)
-        .then(data => { if (data) { sessionSpeakers = data.session || []; renderSpeakers(); } });
-    }
-  });
-  es.addEventListener("speakers", e => {
-    const d = JSON.parse(e.data);
-    if (d.session) { sessionSpeakers = d.session; renderSpeakers(); }
-    if (d.renamed) {
-      fetch("/notes", { credentials: "same-origin" })
-        .then(r => r.ok ? r.json() : null)
-        .then(data => { if (data) { notesLines = data.lines || []; renderNotes(); } });
-    }
-  });
-  es.addEventListener("session", () => {
-    partials.me = ""; partials.room = ""; renderPartial();
-    bootstrap();
-  });
-  es.addEventListener("action", e => {
-    const a = JSON.parse(e.data);
-    if (a && a.id != null) { actionsMap.set(a.id, a); renderActions(); }
-  });
-  es.addEventListener("activity", e => {
-    const d = JSON.parse(e.data);
-    document.getElementById("activity-text").textContent = d.detail ? `${d.state}: ${d.detail}` : (d.state || "idle");
-  });
-  es.addEventListener("safety", e => {
-    safetyLog.push(JSON.parse(e.data));
-    renderSafety();
-  });
-}
-
-bootstrap().then(() => {
-  connectEvents();
-  if (window.location.hash === "#history") toggleHistory();
-});
-</script>
-</body>
-</html>
-"""
 
 
 class MeetingBrain:
@@ -923,6 +228,33 @@ class MeetingBrain:
             summary = self.generate_summary(timeout=httpx.Timeout(20.0, connect=1.0))
         return {"session": self.notes.session_dir.name, "summary": summary}
 
+    def _session_preview(self, notes_file: Path, summary_file: Path) -> tuple[str, int]:
+        line_count = 0
+        first_transcript = ""
+        if notes_file.is_file():
+            for raw in notes_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = raw.strip()
+                if s.startswith("[") and "] " in s:
+                    line_count += 1
+                    if not first_transcript:
+                        after = s.split("] ", 1)[1]
+                        first_transcript = after.split(": ", 1)[1] if ": " in after else after
+        preview = ""
+        if summary_file.is_file():
+            for raw in summary_file.read_text(encoding="utf-8", errors="ignore").splitlines():
+                s = raw.strip()
+                if not s or s.startswith("#"):
+                    continue
+                cleaned = s.lstrip("*-•0123456789.) ").replace("**", "").strip()
+                if cleaned:
+                    preview = cleaned
+                    break
+        if not preview:
+            preview = first_transcript
+        if len(preview) > 96:
+            preview = preview[:93].rstrip() + "..."
+        return preview, line_count
+
     def list_sessions(self, limit: int = 50) -> list[dict[str, Any]]:
         base = self.config.resolved_notes_dir()
         if not base.is_dir():
@@ -942,6 +274,7 @@ class MeetingBrain:
                 for ln in journal_file.read_text(encoding="utf-8").splitlines():
                     if '"op": "create"' in ln or '"op":"create"' in ln:
                         action_count += 1
+            preview, line_count = self._session_preview(notes_file, summary_file)
             rows.append(
                 {
                     "id": entry.name,
@@ -949,6 +282,8 @@ class MeetingBrain:
                     "has_notes": notes_file.is_file(),
                     "has_summary": summary_file.is_file(),
                     "action_count": action_count,
+                    "line_count": line_count,
+                    "preview": preview,
                     "bytes": notes_file.stat().st_size if notes_file.is_file() else 0,
                 }
             )
@@ -984,6 +319,15 @@ class MeetingBrain:
         speakers_state = self.speaker_registry.list_speakers()
         self.event_bus.publish("speakers", {"renamed": res, **speakers_state})
         return {**res, **speakers_state}
+
+    def forget_speaker(self, name: str) -> dict[str, Any]:
+        clean = (name or "").strip()
+        if self.speaker_registry is None:
+            return {"removed": False, "name": clean, "enrolled": [], "session": []}
+        removed = self.speaker_registry.forget(clean)
+        speakers_state = self.speaker_registry.list_speakers()
+        self.event_bus.publish("speakers", {"forgotten": clean, **speakers_state})
+        return {"removed": removed, "name": clean, **speakers_state}
 
     def generate_summary(self, *, timeout: float | httpx.Timeout = 30.0) -> str:
         """Generate and persist `summary.md` in the session directory."""
@@ -1316,7 +660,7 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid token"})
                     return
                 view = (qs.get("view") or [""])[0].strip().lower()
-                location = "/panel#history" if view == "history" else "/panel"
+                location = f"/panel#{view}" if view in ("history", "voices") else "/panel"
                 self.send_response(HTTPStatus.FOUND)
                 self.send_header("Location", location)
                 self.send_header("Set-Cookie", f"{COOKIE_NAME}={self.server.token}; HttpOnly; SameSite=Strict; Path=/")
@@ -1512,9 +856,8 @@ class _MeetingRequestHandler(BaseHTTPRequestHandler):
             if not isinstance(name, str) or not name.strip():
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "field 'name' must be a non-empty string"})
                 return
-            reg = self.server.brain.speaker_registry
-            removed = reg.forget(name) if reg is not None else False
-            self._send_json(HTTPStatus.OK, {"removed": removed, "name": name.strip()})
+            res = self.server.brain.forget_speaker(name)
+            self._send_json(HTTPStatus.OK, res)
             return
 
         route = self._parse_action_route(path)
