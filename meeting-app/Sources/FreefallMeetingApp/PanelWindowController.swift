@@ -1,0 +1,67 @@
+import AppKit
+import SwiftUI
+import WebKit
+
+/// Native window hosting the live SSE approval panel (`/panel`) inside a WKWebView.
+@MainActor
+final class PanelWindowController: NSObject {
+    private var window: NSWindow?
+    private var webView: WKWebView?
+    private var currentURL: URL?
+
+    func open(url: URL) {
+        self.currentURL = url
+        if window == nil {
+            let cfg = WKWebViewConfiguration()
+            cfg.websiteDataStore = .nonPersistent()
+            let wv = WKWebView(frame: NSRect(x: 0, y: 0, width: 960, height: 640), configuration: cfg)
+            self.webView = wv
+
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 980, height: 660),
+                styleMask: [.titled, .closable, .resizable, .miniaturizable],
+                backing: .buffered,
+                defer: false
+            )
+            win.title = "Freefall Meeting — Live Panel"
+            win.isReleasedWhenClosed = false
+            win.contentView = wv
+            win.center()
+            self.window = win
+        }
+
+        webView?.load(URLRequest(url: url))
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+@MainActor
+final class SettingsWindowController {
+    private var window: NSWindow?
+    private let controller: MeetingController
+
+    init(controller: MeetingController) {
+        self.controller = controller
+    }
+
+    func open() {
+        if window == nil {
+            let view = SettingsView(controller: controller)
+            let hosting = NSHostingController(rootView: view)
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 480, height: 470),
+                styleMask: [.titled, .closable],
+                backing: .buffered,
+                defer: false
+            )
+            win.title = "Freefall Meeting Settings"
+            win.isReleasedWhenClosed = false
+            win.contentViewController = hosting
+            win.center()
+            self.window = win
+        }
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+}

@@ -144,6 +144,22 @@ export FREEFALL_MEETING_TOKEN="..."
 
 ### Start the client (MacBook)
 
+#### Option 1: Pure-Swift Menu-Bar App (`FreefallMeeting.app`, recommended)
+
+Build and launch the standalone macOS menu-bar app (zero Python needed on the MacBook; never requests Accessibility, Input Monitoring, or Apple Events):
+
+```bash
+cd meeting-app
+scripts/bundle.sh
+open build/FreefallMeeting.app
+```
+
+- Open **Settings** from the menu-bar icon, paste (or generate) your 32+ character shared token (saved to macOS Keychain), and pick **SSH Tunnel** (`<user>@100.91.1.5:8790`) or **Direct Tailscale URL**.
+- Press `Option+Shift+M` (or click **Start Meeting**) to start/stop recording; a Wispr Flow–style floating pill appears at the bottom of the screen with live mic levels, elapsed time, **Command (PTT)** (`Option+Shift+Space`), and one-click **Panel** access.
+- To keep the brain running quietly in the background on Mac Studio, use `scripts/meeting-studio-launchagent.sh install`.
+
+#### Option 2: Python CLI client
+
 ```bash
 export FREEFALL_MEETING_TOKEN="..."
 .venv/bin/freefall meeting client
