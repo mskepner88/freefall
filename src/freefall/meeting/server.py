@@ -1,0 +1,932 @@
+"""Brain HTTP + SSE server and live approval panel for meeting mode.
+
+Security invariants:
+- Binds ONLY to a literal loopback IP (127.0.0.0/8, ::1) or Tailscale IP
+  (100.64.0.0/10, fd7a:115c:a1e0::/48). Refuses 0.0.0.0, ::, LAN IPs, and names.
+- Requires a 32+ character shared bearer token; refuses to start without one.
+- Every endpoint checks the token with constant-time comparison.
+- `GET /panel?token=...` sets an HttpOnly, SameSite=Strict cookie and redirects
+  to `/panel`. Cookie-authenticated state changes require `X-Freefall-Panel: 1`.
+- Activates `MeetingLock` for the server's entire lifetime.
+"""
+
+from __future__ import annotations
+
+import hmac
+import ipaddress
+import json
+import logging
+import math
+import queue
+import socket
+import threading
+import time
+from http import HTTPStatus
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+from ..safety.meeting_lock import MeetingLock
+from .audio import Chunk
+from .config import MIN_TOKEN_LEN, MeetingConfig
+from .events import EventBus
+from .extract import ActionExtractor, classify_segment
+from .notes import MeetingNotes
+from .queue import ActionQueue
+from .safety import SafetyChecker
+from .transcribe import Segment, Transcriber
+
+log = logging.getLogger(__name__)
+
+TAILSCALE_V4 = ipaddress.IPv4Network("100.64.0.0/10")
+TAILSCALE_V6 = ipaddress.IPv6Network("fd7a:115c:a1e0::/48")
+MAX_AUDIO_BYTES = 2 * 1024 * 1024  # 2 MB
+COOKIE_NAME = "freefall_meeting_session"
+PANEL_HEADER = "X-Freefall-Panel"
+
+
+def validate_bind_host(host: str) -> str:
+    """Allow only literal loopback or Tailscale IP addresses; refuse everything else."""
+    raw = (host or "").strip()
+    if not raw:
+        raise ValueError("meeting serve requires --host / meeting.host (literal Tailscale or loopback IP)")
+    bare = raw.strip("[]")
+    try:
+        ip = ipaddress.ip_address(bare)
+    except ValueError:
+        raise ValueError(
+            f"refused bind host {host!r}: must be a literal loopback or Tailscale IP address (never a hostname)"
+        ) from None
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    if ip.is_unspecified:
+        raise ValueError(f"refused bind host {host!r}: wildcard bind (0.0.0.0 / ::) is not allowed")
+    if ip.is_loopback:
+        return str(ip)
+    if isinstance(ip, ipaddress.IPv4Address) and ip in TAILSCALE_V4:
+        return str(ip)
+    if isinstance(ip, ipaddress.IPv6Address) and ip in TAILSCALE_V6:
+        return str(ip)
+    raise ValueError(
+        f"refused bind host {host!r}: only loopback (127.0.0.0/8, ::1) or Tailscale "
+        "(100.64.0.0/10, fd7a:115c:a1e0::/48) addresses are permitted"
+    )
+
+
+def validate_token(token: str) -> str:
+    if not isinstance(token, str) or len(token) < MIN_TOKEN_LEN or not token.strip():
+        raise ValueError(f"meeting server token must be at least {MIN_TOKEN_LEN} characters")
+    return token
+
+
+_PANEL_HTML = """<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Freefall Meeting Mode</title>
+<style>
+  :root {
+    --bg: #0f1216;
+    --surface: #171c22;
+    --surface-2: #1e252d;
+    --border: #2a333e;
+    --text: #e7edf4;
+    --muted: #8f9ead;
+    --accent: #4c9aff;
+    --ok: #2ecc71;
+    --warn: #f1c40f;
+    --err: #e74c3c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 18px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  header h1 { font-size: 15px; margin: 0; font-weight: 600; }
+  .status-bar { display: flex; align-items: center; gap: 10px; font-size: 13px; color: var(--muted); }
+  .pill {
+    display: inline-block;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    border: 1px solid var(--border);
+    background: var(--surface-2);
+    color: var(--text);
+  }
+  .pill-ok { color: var(--ok); border-color: rgba(46, 204, 113, 0.35); }
+  .pill-warn { color: var(--warn); border-color: rgba(241, 196, 15, 0.35); }
+  .pill-err { color: var(--err); border-color: rgba(231, 76, 60, 0.35); }
+  .pill-accent { color: var(--accent); border-color: rgba(76, 154, 255, 0.35); }
+  main {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 16px;
+    padding: 16px 18px;
+    max-width: 1280px;
+    margin: 0 auto;
+  }
+  @media (max-width: 820px) { main { grid-template-columns: 1fr; } }
+  section {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+  }
+  h2 {
+    margin: 0;
+    font-size: 13px;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--muted);
+  }
+  .card {
+    background: var(--surface-2);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .card-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .card-title { font-weight: 600; font-size: 14px; }
+  .card-meta { font-size: 12px; color: var(--muted); }
+  .card-details { font-size: 13px; color: #cfd8e3; white-space: pre-wrap; }
+  .btn-row { display: flex; gap: 8px; margin-top: 4px; }
+  button {
+    cursor: pointer;
+    border-radius: 6px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 1px solid var(--border);
+    background: var(--surface);
+    color: var(--text);
+  }
+  button.approve { background: rgba(46, 204, 113, 0.16); border-color: rgba(46, 204, 113, 0.45); color: #8af2b3; }
+  button.reject { background: rgba(231, 76, 60, 0.14); border-color: rgba(231, 76, 60, 0.45); color: #f6a59c; }
+  button:hover { filter: brightness(1.12); }
+  #notes-box {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    max-height: 440px;
+    overflow-y: auto;
+    background: #0c0f13;
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px;
+    white-space: pre-wrap;
+  }
+  .empty { font-size: 13px; color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Freefall Meeting Mode (Never Acts)</h1>
+  <div class="status-bar">
+    <span id="activity-text">idle</span>
+    <span id="conn-pill" class="pill pill-accent">connecting</span>
+  </div>
+</header>
+<main>
+  <section>
+    <h2>Actions &amp; Approvals</h2>
+    <div id="actions-list"><div class="empty">No actions yet.</div></div>
+  </section>
+  <section>
+    <h2>Live Transcript</h2>
+    <div id="notes-box">Waiting for speech...</div>
+    <h2>Safety Log</h2>
+    <div id="safety-list"><div class="empty">No safety checks yet.</div></div>
+  </section>
+</main>
+<script>
+const actionsMap = new Map();
+const safetyLog = [];
+let notesLines = [];
+
+function esc(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function stateClass(st) {
+  if (st === "done" || st === "approved") return "pill-ok";
+  if (st === "failed" || st === "rejected") return "pill-err";
+  if (st === "running") return "pill-accent";
+  return "pill-warn";
+}
+
+function renderActions() {
+  const el = document.getElementById("actions-list");
+  const items = Array.from(actionsMap.values()).sort((a, b) => b.id - a.id);
+  if (!items.length) {
+    el.innerHTML = '<div class="empty">No actions yet.</div>';
+    return;
+  }
+  el.innerHTML = items.map(a => {
+    const waiting = a.state === "proposed" || a.state === "draft_ready";
+    const safety = a.safety_verdict
+      ? `<span class="pill ${a.safety_verdict === 'allow' ? 'pill-ok' : (a.safety_verdict === 'refuse' ? 'pill-err' : 'pill-warn')}">safety: ${esc(a.safety_verdict)}</span>`
+      : "";
+    const err = a.error ? `<div class="card-meta">Note: ${esc(a.error)}</div>` : "";
+    const btns = waiting
+      ? `<div class="btn-row">
+           <button class="approve" onclick="act(${a.id}, 'approve')">Approve</button>
+           <button class="reject" onclick="act(${a.id}, 'reject')">Reject</button>
+         </div>`
+      : "";
+    return `<div class="card">
+      <div class="card-head">
+        <span class="card-title">#${a.id} ${esc(a.title)}</span>
+        <div>
+          <span class="pill">${esc(a.kind)}</span>
+          <span class="pill ${stateClass(a.state)}">${esc(a.state)}</span>
+          ${safety}
+        </div>
+      </div>
+      ${a.details ? `<div class="card-details">${esc(a.details)}</div>` : ""}
+      ${err}
+      ${btns}
+    </div>`;
+  }).join("");
+}
+
+function renderNotes() {
+  const box = document.getElementById("notes-box");
+  box.textContent = notesLines.length ? notesLines.slice(-200).join("\\n") : "Waiting for speech...";
+  box.scrollTop = box.scrollHeight;
+}
+
+function renderSafety() {
+  const el = document.getElementById("safety-list");
+  if (!safetyLog.length) {
+    el.innerHTML = '<div class="empty">No safety checks yet.</div>';
+    return;
+  }
+  el.innerHTML = safetyLog.slice(-10).reverse().map(ev =>
+    `<div class="card">
+       <div class="card-head">
+         <span class="card-meta">#${esc(ev.action_id)} ${esc(ev.title)}</span>
+         <span class="pill ${ev.verdict === 'allow' ? 'pill-ok' : (ev.verdict === 'refuse' ? 'pill-err' : 'pill-warn')}">${esc(ev.verdict)}</span>
+       </div>
+       <div class="card-meta">${esc(ev.reason)}</div>
+     </div>`
+  ).join("");
+}
+
+async function act(id, op) {
+  await fetch(`/actions/${id}/${op}`, {
+    method: "POST",
+    headers: { "X-Freefall-Panel": "1" },
+    credentials: "same-origin"
+  });
+}
+
+async function bootstrap() {
+  const [aRes, nRes] = await Promise.all([
+    fetch("/actions", { credentials: "same-origin" }),
+    fetch("/notes", { credentials: "same-origin" })
+  ]);
+  if (aRes.ok) {
+    const data = await aRes.json();
+    for (const a of (data.actions || [])) actionsMap.set(a.id, a);
+    renderActions();
+  }
+  if (nRes.ok) {
+    const data = await nRes.json();
+    notesLines = data.lines || [];
+    renderNotes();
+  }
+}
+
+function connectEvents() {
+  const pill = document.getElementById("conn-pill");
+  const es = new EventSource("/events");
+  es.onopen = () => { pill.textContent = "live"; pill.className = "pill pill-ok"; };
+  es.onerror = () => { pill.textContent = "reconnecting"; pill.className = "pill pill-warn"; };
+  es.addEventListener("segment", e => {
+    const d = JSON.parse(e.data);
+    if (d.line) { notesLines.push(d.line); renderNotes(); }
+  });
+  es.addEventListener("action", e => {
+    const a = JSON.parse(e.data);
+    if (a && a.id != null) { actionsMap.set(a.id, a); renderActions(); }
+  });
+  es.addEventListener("activity", e => {
+    const d = JSON.parse(e.data);
+    document.getElementById("activity-text").textContent = d.detail ? `${d.state}: ${d.detail}` : (d.state || "idle");
+  });
+  es.addEventListener("safety", e => {
+    safetyLog.push(JSON.parse(e.data));
+    renderSafety();
+  });
+}
+
+bootstrap().then(connectEvents);
+</script>
+</body>
+</html>
+"""
+
+
+class MeetingBrain:
+    """Coordinates transcription, rolling notes, owner-only commands, extraction, safety, and queue."""
+
+    def __init__(
+        self,
+        config: MeetingConfig,
+        *,
+        transcriber: Transcriber | None = None,
+        extractor: ActionExtractor | None = None,
+        safety_checker: SafetyChecker | None = None,
+        event_bus: EventBus | None = None,
+        session_dir: str | Path | None = None,
+        coding_cli_binary: str | None = None,
+    ):
+        self.config = config
+        self.event_bus = event_bus or EventBus()
+        self.transcriber = transcriber or Transcriber(config.stt)
+        self.notes = MeetingNotes(config.resolved_notes_dir(), session_dir=session_dir)
+        self.safety_checker = safety_checker or SafetyChecker(
+            llm_base_url=config.llm_base_url,
+            reviewer_model=config.reviewer_model,
+            llm_key=config.resolve_llm_key(),
+            coding_repo=config.coding_repo,
+            event_bus=self.event_bus,
+        )
+        self.extractor = extractor or ActionExtractor(
+            llm_base_url=config.llm_base_url,
+            llm_model=config.llm_model,
+            llm_key=config.resolve_llm_key(),
+            wake_word=config.wake_word,
+        )
+        self.queue = ActionQueue(
+            self.notes.session_dir,
+            config=config,
+            event_bus=self.event_bus,
+            safety_checker=self.safety_checker,
+            on_action_created=self._on_action_created,
+            coding_cli_binary=coding_cli_binary,
+        )
+        for existing in self.queue.list_actions(newest_first=False):
+            self.extractor.remember_title(existing.title)
+
+        self._audio_q: queue.Queue[Chunk | None] = queue.Queue()
+        self._state_lock = threading.RLock()
+        self._extract_lock = threading.Lock()
+        self._stop_event = threading.Event()
+        self._pending_audio = 0
+        self._extracting = False
+        self._unextracted_segments = 0
+        self._pending_commands: list[tuple[Segment, str]] = []
+        self._idle_cond = threading.Condition(self._state_lock)
+
+        self._audio_thread = threading.Thread(target=self._audio_worker, name="meeting-audio", daemon=True)
+        self._extract_thread = threading.Thread(target=self._extract_timer_loop, name="meeting-extract", daemon=True)
+        self._started = False
+
+    def _on_action_created(self, item) -> None:
+        self.notes.append_action(item.id, item.kind, item.title)
+
+    def start_workers(self) -> None:
+        if self._started:
+            return
+        self._started = True
+        self._audio_thread.start()
+        self._extract_thread.start()
+
+    def stop_workers(self) -> None:
+        self._stop_event.set()
+        if self._started:
+            self._audio_q.put(None)
+            self._audio_thread.join(timeout=5.0)
+            self._extract_thread.join(timeout=5.0)
+        self.queue.shutdown(wait=True)
+        self.notes.close()
+        self.event_bus.close()
+
+    def enqueue_audio(self, chunk: Chunk) -> None:
+        with self._state_lock:
+            self._pending_audio += 1
+        self._audio_q.put(chunk)
+
+    def _audio_worker(self) -> None:
+        while True:
+            chunk = self._audio_q.get()
+            if chunk is None:
+                self._audio_q.task_done()
+                return
+            try:
+                self.event_bus.publish("activity", {"state": "transcribing", "detail": f"{chunk.source} chunk"})
+                seg = self.transcriber.transcribe(chunk)
+                if seg is not None:
+                    self.process_segment(seg)
+            except Exception as exc:
+                log.warning("meeting audio transcription failed: %s", exc)
+            finally:
+                self.event_bus.publish("activity", {"state": "idle", "detail": ""})
+                with self._idle_cond:
+                    self._pending_audio = max(0, self._pending_audio - 1)
+                    if self._pending_audio == 0:
+                        self._idle_cond.notify_all()
+                self._audio_q.task_done()
+
+    def process_segment(self, segment: Segment) -> list[Any]:
+        """Record a transcribed segment, enforce owner-only commands, and return any newly queued actions."""
+        line = self.notes.append_segment(segment)
+        if not line:
+            return []
+        self.event_bus.publish(
+            "segment",
+            {
+                "t": segment.t,
+                "source": segment.source,
+                "text": segment.text,
+                "ptt": segment.ptt,
+                "line": line,
+            },
+        )
+        match = classify_segment(segment, wake_word=self.config.wake_word)
+        if match.directive == "approve":
+            waiting = self.queue.newest_waiting()
+            if waiting is not None:
+                try:
+                    self.queue.approve(waiting.id, by_user=True)
+                except (PermissionError, ValueError, KeyError) as exc:
+                    log.warning("voice approve failed for action #%s: %s", waiting.id, exc)
+            return []
+        if match.directive == "reject":
+            waiting = self.queue.newest_waiting()
+            if waiting is not None:
+                try:
+                    self.queue.reject(waiting.id, reason="rejected by owner command")
+                except (ValueError, KeyError) as exc:
+                    log.warning("voice reject failed for action #%s: %s", waiting.id, exc)
+            return []
+        if match.directive == "command":
+            with self._state_lock:
+                self._pending_commands.append((segment, match.command_text))
+                self._unextracted_segments += 1
+            return self.run_extraction_once()
+
+        with self._state_lock:
+            self._unextracted_segments += 1
+        return []
+
+    def run_extraction_once(self) -> list[Any]:
+        """Run one extraction cycle over recent context and any pending owner commands."""
+        with self._extract_lock:
+            with self._state_lock:
+                if self._unextracted_segments == 0 and not self._pending_commands:
+                    return []
+                commands = list(self._pending_commands)
+                self._pending_commands.clear()
+                self._unextracted_segments = 0
+                self._extracting = True
+            created = []
+            try:
+                self.event_bus.publish("activity", {"state": "extracting", "detail": "extracting action items"})
+                recent = self.notes.recent_segments(self.config.context_minutes)
+                extracted = self.extractor.extract(recent, commands=commands)
+                for act in extracted:
+                    item = self.queue.propose(
+                        act.kind,
+                        act.title,
+                        act.details,
+                        owner=act.owner,
+                        to=act.to,
+                        from_command=act.from_command,
+                    )
+                    created.append(item)
+            finally:
+                self.event_bus.publish("activity", {"state": "idle", "detail": ""})
+                with self._idle_cond:
+                    self._extracting = False
+                    self._idle_cond.notify_all()
+            return created
+
+    def _extract_timer_loop(self) -> None:
+        interval = max(1.0, float(self.config.extract_every_seconds))
+        while not self._stop_event.wait(timeout=interval):
+            try:
+                self.run_extraction_once()
+            except Exception as exc:
+                log.warning("periodic action extraction error: %s", exc)
+
+    def flush(self, timeout: float = 30.0) -> bool:
+        """Drain pending audio, run extraction on new segments, and wait for queue workers."""
+        deadline = time.monotonic() + timeout
+        with self._idle_cond:
+            while self._pending_audio > 0:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return False
+                self._idle_cond.wait(timeout=rem)
+        self.run_extraction_once()
+        rem = max(0.1, deadline - time.monotonic())
+        return self.queue.wait_idle(timeout=rem)
+
+    def is_idle(self) -> bool:
+        with self._state_lock:
+            return (
+                self._pending_audio == 0
+                and not self._extracting
+                and self._unextracted_segments == 0
+                and self.queue.is_idle()
+            )
+
+    def health_payload(self) -> dict[str, Any]:
+        with self._state_lock:
+            return {
+                "ok": True,
+                "idle": self.is_idle(),
+                "pending_audio": self._pending_audio,
+                "active_workers": self.queue.active_workers(),
+                "extracting": self._extracting,
+            }
+
+
+class _DualStackThreadingHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, server_address, handler_cls, brain: MeetingBrain, token: str, heartbeat_s: float):
+        host, _ = server_address
+        ip = ipaddress.ip_address(host)
+        self.address_family = socket.AF_INET6 if isinstance(ip, ipaddress.IPv6Address) else socket.AF_INET
+        self.brain = brain
+        self.token = token
+        self.heartbeat_s = heartbeat_s
+        super().__init__(server_address, handler_cls)
+
+
+class _MeetingRequestHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: _DualStackThreadingHTTPServer
+
+    def log_message(self, format: str, *args) -> None:
+        # Never log raw query strings (which may include ?token= on /panel).
+        log.debug("meeting-http %s %s", self.command, urlsplit(self.path).path)
+
+    def _send_json(self, status: int, payload: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_bytes(
+        self,
+        status: int,
+        body: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _bearer_valid(self) -> bool:
+        auth = self.headers.get("Authorization", "")
+        if not auth.startswith("Bearer "):
+            return False
+        candidate = auth[7:]
+        return hmac.compare_digest(candidate, self.server.token)
+
+    def _cookie_valid(self) -> bool:
+        raw_cookie = self.headers.get("Cookie", "")
+        if not raw_cookie:
+            return False
+        jar = SimpleCookie()
+        try:
+            jar.load(raw_cookie)
+        except Exception:
+            return False
+        morsel = jar.get(COOKIE_NAME)
+        if morsel is None:
+            return False
+        return hmac.compare_digest(morsel.value, self.server.token)
+
+    def _authenticate(self, *, mutating: bool = False) -> bool:
+        if self._bearer_valid():
+            return True
+        if self._cookie_valid():
+            if mutating and self.headers.get(PANEL_HEADER) != "1":
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": f"missing {PANEL_HEADER}: 1 header"})
+                return False
+            return True
+        self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "unauthorized"})
+        return False
+
+    def _parse_action_route(self, path: str) -> tuple[int, str] | None:
+        parts = [p for p in path.split("/") if p]
+        if len(parts) == 3 and parts[0] == "actions":
+            try:
+                return int(parts[1]), parts[2]
+            except ValueError:
+                return None
+        return None
+
+    def do_GET(self) -> None:
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path == "/panel":
+            query_tokens = qs.get("token")
+            if query_tokens:
+                tok = query_tokens[0]
+                if not hmac.compare_digest(tok, self.server.token):
+                    self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "invalid token"})
+                    return
+                self.send_response(HTTPStatus.FOUND)
+                self.send_header("Location", "/panel")
+                self.send_header("Set-Cookie", f"{COOKIE_NAME}={self.server.token}; HttpOnly; SameSite=Strict; Path=/")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            if not self._authenticate(mutating=False):
+                return
+            self._send_bytes(HTTPStatus.OK, _PANEL_HTML.encode("utf-8"), "text/html; charset=utf-8")
+            return
+
+        if not self._authenticate(mutating=False):
+            return
+
+        if path == "/health":
+            self._send_json(HTTPStatus.OK, self.server.brain.health_payload())
+            return
+
+        if path == "/actions":
+            items = [a.to_dict() for a in self.server.brain.queue.list_actions(newest_first=True)]
+            self._send_json(HTTPStatus.OK, {"actions": items})
+            return
+
+        if path == "/notes":
+            self._send_json(HTTPStatus.OK, {"lines": self.server.brain.notes.tail(200)})
+            return
+
+        if path == "/events":
+            self._handle_sse(qs)
+            return
+
+        route = self._parse_action_route(path)
+        if route is not None and route[1] == "draft":
+            action_id, _ = route
+            item = self.server.brain.queue.get(action_id)
+            if item is None or not item.draft_path:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "draft not found"})
+                return
+            draft_file = Path(item.draft_path)
+            if not draft_file.is_file():
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "draft file missing"})
+                return
+            ctype = "message/rfc822" if draft_file.suffix == ".eml" else "text/markdown; charset=utf-8"
+            self._send_bytes(HTTPStatus.OK, draft_file.read_bytes(), ctype)
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    def _handle_sse(self, qs: dict[str, list[str]]) -> None:
+        qs_last = qs.get("last_event_id")
+        raw_last = self.headers.get("Last-Event-ID") or (qs_last[0] if qs_last else None)
+        last_id: int | None = None
+        if raw_last is not None:
+            try:
+                last_id = int(str(raw_last).strip())
+            except ValueError:
+                last_id = None
+
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        replay, sub_q = self.server.brain.event_bus.subscribe(last_event_id=last_id)
+        try:
+            for ev in replay:
+                self.wfile.write(ev.to_sse())
+            self.wfile.flush()
+            while True:
+                try:
+                    live_ev = sub_q.get(timeout=self.server.heartbeat_s)
+                except queue.Empty:
+                    self.wfile.write(b": heartbeat\n\n")
+                    self.wfile.flush()
+                    continue
+                if live_ev is None:
+                    break
+                self.wfile.write(live_ev.to_sse())
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, OSError):
+            pass
+        finally:
+            self.server.brain.event_bus.unsubscribe(sub_q)
+            self.close_connection = True
+
+    def do_POST(self) -> None:
+        if not self._authenticate(mutating=True):
+            return
+
+        parsed = urlsplit(self.path)
+        path = parsed.path
+        qs = parse_qs(parsed.query)
+
+        if path == "/audio":
+            self._handle_audio(qs)
+            return
+
+        if path == "/flush":
+            ok = self.server.brain.flush(timeout=30.0)
+            self._send_json(HTTPStatus.OK, {"ok": ok, **self.server.brain.health_payload()})
+            return
+
+        route = self._parse_action_route(path)
+        if route is not None:
+            action_id, op = route
+            try:
+                if op == "approve":
+                    item = self.server.brain.queue.approve(action_id, by_user=True)
+                elif op == "reject":
+                    item = self.server.brain.queue.reject(action_id)
+                elif op == "done":
+                    item = self.server.brain.queue.mark_done(action_id)
+                else:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "unknown action operation"})
+                    return
+            except KeyError:
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": f"unknown action #{action_id}"})
+                return
+            except PermissionError as exc:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": str(exc)})
+                return
+            except ValueError as exc:
+                self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+                return
+            self._send_json(HTTPStatus.OK, {"action": item.to_dict()})
+            return
+
+        self._send_json(HTTPStatus.NOT_FOUND, {"error": "not found"})
+
+    def _handle_audio(self, qs: dict[str, list[str]]) -> None:
+        source = (qs.get("source") or [""])[0].strip().lower()
+        if source not in ("me", "room"):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "source must be 'me' or 'room'"})
+            return
+        raw_t = (qs.get("t") or ["0"])[0]
+        try:
+            t_val = float(raw_t)
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid timestamp t"})
+            return
+        if not math.isfinite(t_val) or t_val < 0:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "timestamp t must be finite and non-negative"})
+            return
+        ptt_raw = (qs.get("ptt") or ["0"])[0].strip().lower()
+        ptt = ptt_raw in ("1", "true", "yes")
+
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            self._send_json(HTTPStatus.LENGTH_REQUIRED, {"error": "Content-Length required"})
+            return
+        try:
+            content_len = int(raw_len)
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid Content-Length"})
+            return
+        if content_len < 0 or content_len > MAX_AUDIO_BYTES:
+            self._send_json(
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE, {"error": f"audio chunk exceeds {MAX_AUDIO_BYTES} bytes"}
+            )
+            return
+
+        body = self.rfile.read(content_len) if content_len > 0 else b""
+        chunk = Chunk(source=source, t_start=t_val, pcm16_mono_16k=body, ptt=ptt)  # type: ignore[arg-type]
+        self.server.brain.enqueue_audio(chunk)
+        self._send_json(HTTPStatus.ACCEPTED, {"queued": True})
+
+
+class MeetingServer:
+    """Lifecycle wrapper for the threaded meeting-mode brain HTTP server."""
+
+    def __init__(
+        self,
+        config: MeetingConfig,
+        *,
+        token: str,
+        brain: MeetingBrain | None = None,
+        heartbeat_s: float = 15.0,
+    ):
+        self.host = validate_bind_host(config.host)
+        self.token = validate_token(token)
+        self.config = config
+        self.brain = brain or MeetingBrain(config)
+        self.heartbeat_s = float(heartbeat_s)
+        self._httpd: _DualStackThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+        self._lock_held = False
+
+    @property
+    def port(self) -> int:
+        if self._httpd is not None:
+            return int(self._httpd.server_address[1])
+        return self.config.port
+
+    @property
+    def base_url(self) -> str:
+        host_fmt = f"[{self.host}]" if ":" in self.host else self.host
+        return f"http://{host_fmt}:{self.port}"
+
+    def start(self, *, background: bool = False) -> None:
+        if self._httpd is not None:
+            return
+        MeetingLock.activate()
+        self._lock_held = True
+        try:
+            self.brain.start_workers()
+            self._httpd = _DualStackThreadingHTTPServer(
+                (self.host, self.config.port),
+                _MeetingRequestHandler,
+                brain=self.brain,
+                token=self.token,
+                heartbeat_s=self.heartbeat_s,
+            )
+            if background:
+                self._thread = threading.Thread(
+                    target=self._httpd.serve_forever,
+                    kwargs={"poll_interval": 0.2},
+                    name="meeting-http-server",
+                    daemon=True,
+                )
+                self._thread.start()
+            else:
+                self._httpd.serve_forever(poll_interval=0.2)
+        except BaseException:
+            self.stop()
+            raise
+
+    def stop(self) -> None:
+        if self._httpd is not None:
+            try:
+                self._httpd.shutdown()
+                self._httpd.server_close()
+            finally:
+                self._httpd = None
+        if self._thread is not None:
+            self._thread.join(timeout=5.0)
+            self._thread = None
+        self.brain.stop_workers()
+        if self._lock_held:
+            self._lock_held = False
+            MeetingLock.release()
+
+    def __enter__(self) -> MeetingServer:
+        self.start(background=True)
+        return self
+
+    def __exit__(self, *args) -> None:
+        self.stop()

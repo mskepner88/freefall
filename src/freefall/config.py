@@ -115,6 +115,8 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        # Meeting mode endpoints, models, tokens and dispatch commands.
+        "meeting",
     }
 )
 

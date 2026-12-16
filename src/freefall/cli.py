@@ -1384,6 +1384,10 @@ def build_parser() -> argparse.ArgumentParser:
     nr.add_argument("app")
     nsub.add_parser("clear", help="forget all notes for all apps")
     notes.set_defaults(func=cmd_notes)
+
+    from .meeting.cli import add_meeting_parser
+
+    add_meeting_parser(sub)
     return p
 
 
